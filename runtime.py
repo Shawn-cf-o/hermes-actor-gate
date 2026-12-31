@@ -1,4 +1,4 @@
-"""Runtime integration between Actor Gate policy evaluation and Hermes Agent (v0.1.1).
+"""Runtime integration between Actor Gate policy evaluation and Hermes Agent (v0.2.1).
 
 Security design:
 - Never performs blocking disk I/O during plugin ``register()``.
@@ -97,6 +97,9 @@ def read_hermes_identity() -> ActorIdentity:
             get_session_env,
             session_context_engaged,
         )
+        import sys as _sys
+
+        turn_requester_fn = getattr(_sys.modules.get("gateway.session_context"), "turn_requester", None)
     except Exception:
         # Fail closed when Hermes session context is unavailable (e.g. isolated host or version mismatch).
         return ActorIdentity(source="unbound")
@@ -131,6 +134,23 @@ def read_hermes_identity() -> ActorIdentity:
             chat_type=chat_type,
             turn_origin=str(turn_origin),
         )
+
+    if engaged and callable(turn_requester_fn):
+        try:
+            requester = turn_requester_fn()
+        except Exception:
+            requester = None
+        if isinstance(requester, str) and not requester.strip():
+            return ActorIdentity(
+                source="automation",
+                platform=platform,
+                actor_id=actor_id,
+                user_id=user_id,
+                user_id_alt=user_id_alt,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                turn_origin="empty_turn_requester",
+            )
 
     if not engaged:
         # Outside a gateway host: never trust process env for gateway human identity.
@@ -284,6 +304,10 @@ def _read_regular_policy_file(raw_path: str) -> Mapping[str, Any]:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise PolicyValidationError(f"policy_file is not a regular file: {path}")
+        if os.name == "posix" and (fst.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise PolicyValidationError(
+                f"policy_file must not be group- or world-writable (use chmod 600): {path}"
+            )
         if fst.st_size > _MAX_POLICY_FILE_BYTES:
             raise PolicyValidationError(
                 f"policy_file exceeds max size ({_MAX_POLICY_FILE_BYTES} bytes): {fst.st_size}"

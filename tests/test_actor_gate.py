@@ -1,4 +1,4 @@
-"""Comprehensive security, concurrency, and Hermes-integration tests for hermes-actor-gate v0.1.1."""
+"""Comprehensive security, concurrency, and Hermes-integration tests for hermes-actor-gate v0.2.1."""
 
 from __future__ import annotations
 
@@ -594,6 +594,15 @@ def test_chat_ceiling_missing_chat_id_fails_closed(tmp_path: Path) -> None:
         [{"name": "bad", "chats": ["oc_missing_platform"], "allow": ["*"]}],
         [{"name": "bad", "chats": ["feishu:oc_*"], "allow": ["*"]}],
         [{"name": "bad", "chats": ["feishu:oc_1"], "allow": ["*"], "extra": 1}],
+        # P1-1 regressions: invisible chars, wrong prefixes, non-oc Feishu IDs, newlines
+        [{"name": "bad", "chats": ["feishu:oc_1\u200b"], "allow": []}],
+        [{"name": "bad", "chats": ["feishu:group:oc_1"], "allow": []}],
+        [{"name": "bad", "chats": ["feishu:ou_123"], "allow": []}],
+        [{"name": "bad", "chats": ["feishu:OC_123"], "allow": []}],
+        [{"name": "bad", "chats": ["feishu:oc_1:omt_1"], "allow": []}],
+        [{"name": "bad", "chats": ["telegram:group:123"], "allow": []}],
+        [{"name": "bad", "chats": ["feishu\n:oc_1"], "allow": []}],
+        [{"name": "bad\nname", "chats": ["feishu:oc_1"], "allow": []}],
         [
             {"name": "dup", "chats": ["feishu:oc_1"], "allow": ["*"]},
             {"name": "dup", "chats": ["feishu:oc_2"], "allow": ["*"]},
@@ -603,4 +612,200 @@ def test_chat_ceiling_missing_chat_id_fails_closed(tmp_path: Path) -> None:
 def test_chat_ceilings_strict_validation(bad_ceilings: Any) -> None:
     with pytest.raises(PolicyValidationError):
         parse_policy(_base_settings(chat_ceilings=bad_ceilings))
+
+
+def test_read_hermes_identity_extracts_chat_id_chat_type_and_empty_requester(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wiring test: read_hermes_identity reads CHAT_ID/CHAT_TYPE and classifies empty turn_requester."""
+    state: dict[str, Any] = {
+        "requester": "ou_alice",
+        "bound": {
+            "HERMES_SESSION_PLATFORM": "feishu",
+            "HERMES_SESSION_ACTOR_ID": "ou_alice",
+            "HERMES_SESSION_USER_ID": "ou_alice",
+            "HERMES_SESSION_USER_ID_ALT": "on_alice_union",
+            "HERMES_SESSION_CHAT_ID": "oc_dev_group_1",
+            "HERMES_SESSION_CHAT_TYPE": "group",
+        },
+    }
+    fake_pkg = types.ModuleType("gateway")
+    fake_mod = types.ModuleType("gateway.session_context")
+    fake_mod.session_context_engaged = lambda: True
+    fake_mod.bound_session_env = lambda name: state["bound"].get(name, "")
+    fake_mod.get_session_env = lambda name, default="": state["bound"].get(name, default)
+    fake_mod.bound_turn_origin = lambda: None
+    fake_mod.turn_requester = lambda: state["requester"]
+    monkeypatch.setitem(sys.modules, "gateway", fake_pkg)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_mod)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+    ident = read_hermes_identity()
+    assert ident.source == "gateway"
+    assert ident.chat_id == "oc_dev_group_1"
+    assert ident.chat_type == "group"
+    assert ident.is_group_chat() is True
+
+    # P1-2: empty turn_requester() -> automation (e.g. /goal or /loop unattended turns)
+    state["requester"] = ""
+    auto_ident = read_hermes_identity()
+    assert auto_ident.source == "automation"
+    assert auto_ident.turn_origin == "empty_turn_requester"
+
+
+def test_empty_or_forum_chat_type_fails_closed_into_group_wildcard() -> None:
+    """P2-1 regression: empty or forum chat_type must match platform:group:*, while dm does not."""
+    pol = parse_policy(
+        _base_settings(
+            chat_ceilings=[
+                {"name": "default-groups-zero", "chats": ["feishu:group:*"], "allow": []},
+            ]
+        )
+    )
+    for ct in ("", "forum", "group", "supergroup"):
+        ident = ActorIdentity(
+            source="gateway",
+            platform="feishu",
+            actor_id="ou_alice",
+            user_id="ou_alice",
+            chat_id="oc_unknown_1",
+            chat_type=ct,
+        )
+        d = evaluate(pol, ident, "terminal")
+        assert not d.allowed and d.reason == "chat_ceiling_denied"
+
+    dm = ActorIdentity(
+        source="gateway",
+        platform="feishu",
+        actor_id="ou_alice",
+        user_id="ou_alice",
+        chat_id="oc_dm_1",
+        chat_type="dm",
+    )
+    assert evaluate(pol, dm, "terminal").allowed
+
+
+def test_broader_ceiling_deny_persists_under_exact_ceiling_allow() -> None:
+    """P2-4 regression: broader platform:* / group:* deny cannot be dropped by exact ceiling allow."""
+    pol = parse_policy(
+        _base_settings(
+            chat_ceilings=[
+                {"name": "feishu-all-no-terminal", "chats": ["feishu:*"], "allow": ["*"], "deny": ["terminal"]},
+                {"name": "trusted-group", "chats": ["feishu:oc_trusted"], "allow": ["*"]},
+            ]
+        )
+    )
+    ident = ActorIdentity(
+        source="gateway",
+        platform="feishu",
+        actor_id="ou_alice",
+        user_id="ou_alice",
+        chat_id="oc_trusted",
+        chat_type="group",
+    )
+    d_term = evaluate(pol, ident, "terminal")
+    assert not d_term.allowed and d_term.reason == "chat_ceiling_deny"
+    assert d_term.deciding_rule == "feishu-all-no-terminal"
+    assert evaluate(pol, ident, "mcp__tracker__list_issues").allowed
+
+
+def test_narrowed_guarded_tools_cannot_bypass_deny_on_unverified_turns() -> None:
+    """P2-2 regression: unbound / missing-chat_id turns still respect explicit deny outside guarded_tools."""
+    pol = parse_policy(
+        _base_settings(
+            guarded_tools=["mcp__*"],
+            chat_ceilings=[
+                {"name": "no-term-group", "chats": ["feishu:oc_1"], "allow": ["mcp__*"], "deny": ["terminal"]},
+            ],
+        )
+    )
+    unbound = ActorIdentity(source="unbound", platform="feishu")
+    d1 = evaluate(pol, unbound, "terminal")
+    assert not d1.allowed and d1.reason == "unverified_turn_deny"
+
+    missing_chat = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice", chat_id="", chat_type="group"
+    )
+    d2 = evaluate(pol, missing_chat, "terminal")
+    assert not d2.allowed and d2.reason == "unverified_turn_deny"
+
+
+def test_unrelated_platform_webhook_with_long_chat_id_not_blocked_by_feishu_ceilings() -> None:
+    """P2-5 regression: Feishu-only chat_ceilings must not fail-closed webhook turns with long chat_ids."""
+    settings = _base_settings(
+        chat_ceilings=[
+            {"name": "feishu-zero", "chats": ["feishu:group:*"], "allow": []},
+        ]
+    )
+    settings["rules"].append(
+        {
+            "name": "webhook-inbox",
+            "ids": ["webhook:webhook:inbox"],
+            "allow": ["mcp__tracker__list_*"],
+        }
+    )
+    pol = parse_policy(settings)
+    wh_ident = ActorIdentity(
+        source="gateway",
+        platform="webhook",
+        actor_id="webhook:inbox",
+        user_id="webhook:inbox",
+        chat_id="delivery-" + "x" * 300,
+        chat_type="dm",
+    )
+    d = evaluate(pol, wh_ident, "mcp__tracker__list_issues")
+    assert d.allowed and d.reason == "rule_allow"
+
+
+def test_multiple_same_tier_ceilings_intersect_and_chat_id_change_blocks(tmp_path: Path) -> None:
+    """Same-tier ceilings intersect; mid-evaluation chat_id change triggers identity_changed."""
+    pol = parse_policy(
+        _base_settings(
+            chat_ceilings=[
+                {"name": "c1", "chats": ["feishu:oc_shared"], "allow": ["mcp__tracker__*", "terminal"]},
+                {"name": "c2", "chats": ["feishu:oc_shared"], "allow": ["mcp__tracker__list_*"]},
+            ]
+        )
+    )
+    ident = ActorIdentity(
+        source="gateway",
+        platform="feishu",
+        actor_id="ou_alice",
+        user_id="ou_alice",
+        chat_id="oc_shared",
+        chat_type="group",
+    )
+    assert evaluate(pol, ident, "mcp__tracker__list_issues").allowed
+    d_create = evaluate(pol, ident, "mcp__tracker__create_issue")
+    assert not d_create.allowed and d_create.reason == "chat_ceiling_denied"
+
+    # Mid-evaluation chat_id mutation -> identity_changed block
+    calls = [0]
+    ident_ok = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_ok", chat_type="group",
+    )
+    ident_mutated = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_restricted", chat_type="group",
+    )
+
+    def flaky_reader() -> ActorIdentity:
+        calls[0] += 1
+        return ident_ok if calls[0] == 1 else ident_mutated
+
+    audit_path = tmp_path / "audit.change.jsonl"
+    rt = ActorGateRuntime(
+        settings_loader=lambda: _base_settings(
+            chat_ceilings=[{"name": "c-rest", "chats": ["feishu:oc_restricted"], "allow": []}]
+        ),
+        identity_reader=flaky_reader,
+        audit_logger=AuditLogger(audit_path),
+    )
+    res = rt.pre_tool_call("mcp__tracker__list_issues", {})
+    assert res is not None and res["action"] == "block"
+    row = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["reason"] == "identity_changed"
+    assert row["chat_id"] == "oc_restricted"
+
 

@@ -1,5 +1,5 @@
 name: actor-gate
-version: "0.2.0"
+version: "0.2.1"
 manifest_version: 2
 api_version: 1
 description: "Fail-closed per-actor and per-chat ceiling tool & MCP access control for Hermes Agent. Enforces static allow/deny rules in pre_tool_call using HERMES_SESSION_ACTOR_ID intersected with optional per-chat ceilings (HERMES_SESSION_CHAT_ID), so no user's privileges can exceed a chat's boundary."

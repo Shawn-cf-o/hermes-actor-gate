@@ -1,4 +1,4 @@
-"""Pure, strict policy parsing and evaluation for Actor Gate (v0.2.0).
+"""Pure, strict policy parsing and evaluation for Actor Gate (v0.2.1).
 
 Design invariants:
 - Fail closed on any schema, type, duplicate-key, or unknown-field error.
@@ -10,9 +10,10 @@ Design invariants:
   privilege bleed in shared threads or queued/interrupted turns.
 - Effective gateway permission is ``actor_rules INTERSECT chat_ceiling``:
   a chat ceiling can ONLY restrict, never widen, an actor's permissions.
-  Exact ``platform:chat_id`` ceilings take precedence over wildcard
-  ``platform:group:*`` / ``platform:*`` ceilings so operators can lock down
-  unknown groups by default while granting known groups their exact bounds.
+  For ``allow``, exact ``platform:chat_id`` ceilings take precedence over
+  ``platform:group:*`` and ``platform:*`` defaults. For ``deny``, all matching
+  ceiling tiers accumulate so a broader ceiling's ``deny`` cannot be silently
+  dropped by a narrower ceiling's ``allow``.
 - Global ``deny_tools``, per-actor ``deny``, and chat ceiling ``deny`` always
   override ``allow``, even for tools outside ``guarded_tools``.
 """
@@ -48,8 +49,11 @@ _INLINE_POLICY_KEYS = frozenset(
 _KNOWN_POLICY_KEYS = frozenset({"policy_file"}) | _INLINE_POLICY_KEYS
 _KNOWN_RULE_KEYS = frozenset({"name", "ids", "allow", "deny"})
 _KNOWN_CEILING_KEYS = frozenset({"name", "chats", "allow", "deny"})
-_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_PLATFORM_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_PRINTABLE_ASCII_ID_RE = re.compile(r"[\x21-\x7e]{1,256}")
+_FEISHU_CHAT_ID_RE = re.compile(r"oc_[A-Za-z0-9_-]{1,128}")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DM_CHAT_TYPES = frozenset({"dm", "p2p", "private", "direct"})
 
 
@@ -61,13 +65,23 @@ def _is_valid_runtime_id(value: str) -> bool:
     return (
         isinstance(value, str)
         and 0 < len(value) <= MAX_ID_LENGTH
-        and value == value.strip()
-        and _CONTROL_OR_SPACE_RE.search(value) is None
+        and bool(_PRINTABLE_ASCII_ID_RE.fullmatch(value))
     )
 
 
 def _is_valid_platform(value: str) -> bool:
-    return isinstance(value, str) and bool(_PLATFORM_RE.match(value))
+    return isinstance(value, str) and bool(_PLATFORM_RE.fullmatch(value))
+
+
+def _validate_entry_name(raw: Any, field: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise PolicyValidationError(f"'{field}' must be a non-empty string")
+    name = raw.strip()
+    if _CONTROL_CHAR_RE.search(name) is not None or len(name) > 128:
+        raise PolicyValidationError(
+            f"'{field}' must be <= 128 chars and contain no control characters/newlines: {raw!r}"
+        )
+    return name
 
 
 @dataclass(frozen=True)
@@ -100,9 +114,9 @@ class ActorIdentity:
         return tuple(principals)
 
     def is_group_chat(self) -> bool:
-        """True when this gateway turn is in a group/shared chat rather than a DM."""
+        """True when this gateway turn is not explicitly a direct/private DM (fail-closed)."""
         ct = self.chat_type.strip().lower()
-        return bool(ct) and ct not in _DM_CHAT_TYPES
+        return ct not in _DM_CHAT_TYPES
 
 
 @dataclass(frozen=True)
@@ -130,11 +144,15 @@ class ChatCeiling:
     """One static per-chat upper bound on allowed tools."""
 
     name: str
-    exact_chats: frozenset[str]         # "feishu:oc_xxx"
+    exact_chats: frozenset[str]               # "feishu:oc_xxx"
     group_wildcard_platforms: frozenset[str]  # "feishu" from "feishu:group:*"
     all_wildcard_platforms: frozenset[str]    # "feishu" from "feishu:*"
-    allow: tuple[str, ...]              # empty tuple () = 0 guarded tools allowed in this chat
+    platforms: frozenset[str]                 # all platforms referenced by this ceiling
+    allow: tuple[str, ...]                    # empty tuple () = 0 guarded tools allowed in this chat
     deny: tuple[str, ...]
+
+    def applies_to_platform(self, platform: str) -> bool:
+        return platform in self.platforms
 
     def matches_exact(self, platform: str, chat_id: str) -> bool:
         return f"{platform}:{chat_id}" in self.exact_chats
@@ -233,8 +251,8 @@ def _parse_principal_entry(raw: Any, field: str) -> tuple[str | None, str | None
     return f"{platform}:{ident}", None
 
 
-def _parse_chat_target(raw: Any, field: str) -> tuple[str, str]:
-    """Return ``(kind, value)`` where kind is 'exact' | 'group_wildcard' | 'all_wildcard'."""
+def _parse_chat_target(raw: Any, field: str) -> tuple[str, str, str]:
+    """Return ``(kind, value, platform)`` where kind is 'exact' | 'group_wildcard' | 'all_wildcard'."""
     if not isinstance(raw, str):
         raise PolicyValidationError(f"'{field}' must be a string, got {type(raw).__name__}")
     if not raw or raw != raw.strip() or ":" not in raw:
@@ -246,16 +264,28 @@ def _parse_chat_target(raw: Any, field: str) -> tuple[str, str]:
     if not _is_valid_platform(platform):
         raise PolicyValidationError(f"'{field}' has invalid platform {platform_raw!r}")
     if rest == "*":
-        return "all_wildcard", platform
+        return "all_wildcard", platform, platform
     if rest == "group:*":
-        return "group_wildcard", platform
+        return "group_wildcard", platform, platform
+    if rest.lower().startswith("group:"):
+        raise PolicyValidationError(
+            f"'{field}' uses 'group:' prefix with a literal id {rest!r}; "
+            f"use '{platform}:<chat_id>' or '{platform}:group:*'"
+        )
     if not _is_valid_runtime_id(rest):
-        raise PolicyValidationError(f"'{field}' has invalid chat_id {rest!r}")
+        raise PolicyValidationError(
+            f"'{field}' has invalid chat_id {rest!r} (must be printable ASCII without whitespace)"
+        )
     if "*" in rest or "?" in rest or "[" in rest:
         raise PolicyValidationError(
             f"'{field}' only allows exact chat_id, 'platform:group:*', or 'platform:*', got {rest!r}"
         )
-    return "exact", f"{platform}:{rest}"
+    if platform == "feishu" and not _FEISHU_CHAT_ID_RE.fullmatch(rest):
+        raise PolicyValidationError(
+            f"'{field}' has invalid Feishu chat_id {rest!r} "
+            "(expected 'oc_<alnum/underscore/dash>', 'feishu:group:*', or 'feishu:*')"
+        )
+    return "exact", f"{platform}:{rest}", platform
 
 
 def _parse_rule(raw: Any, index: int, seen_names: set[str]) -> ActorRule:
@@ -266,10 +296,7 @@ def _parse_rule(raw: Any, index: int, seen_names: set[str]) -> ActorRule:
     if unknown:
         raise PolicyValidationError(f"'{prefix}' has unknown key(s): {', '.join(unknown)}")
 
-    raw_name = raw.get("name", f"rule-{index}")
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        raise PolicyValidationError(f"'{prefix}.name' must be a non-empty string")
-    name = raw_name.strip()
+    name = _validate_entry_name(raw.get("name", f"rule-{index}"), f"{prefix}.name")
     if name in seen_names:
         raise PolicyValidationError(f"Duplicate rule name {name!r} at '{prefix}'")
     seen_names.add(name)
@@ -311,10 +338,7 @@ def _parse_chat_ceiling(raw: Any, index: int, seen_names: set[str]) -> ChatCeili
     if unknown:
         raise PolicyValidationError(f"'{prefix}' has unknown key(s): {', '.join(unknown)}")
 
-    raw_name = raw.get("name", f"ceiling-{index}")
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        raise PolicyValidationError(f"'{prefix}.name' must be a non-empty string")
-    name = raw_name.strip()
+    name = _validate_entry_name(raw.get("name", f"ceiling-{index}"), f"{prefix}.name")
     if name in seen_names:
         raise PolicyValidationError(f"Duplicate chat_ceiling name {name!r} at '{prefix}'")
     seen_names.add(name)
@@ -328,8 +352,10 @@ def _parse_chat_ceiling(raw: Any, index: int, seen_names: set[str]) -> ChatCeili
     exact_chats: set[str] = set()
     group_wild: set[str] = set()
     all_wild: set[str] = set()
+    platforms: set[str] = set()
     for idx, entry in enumerate(raw_chats):
-        kind, val = _parse_chat_target(entry, f"{prefix}.chats[{idx}]")
+        kind, val, plat = _parse_chat_target(entry, f"{prefix}.chats[{idx}]")
+        platforms.add(plat)
         if kind == "exact":
             exact_chats.add(val)
         elif kind == "group_wildcard":
@@ -346,6 +372,7 @@ def _parse_chat_ceiling(raw: Any, index: int, seen_names: set[str]) -> ChatCeili
         exact_chats=frozenset(exact_chats),
         group_wildcard_platforms=frozenset(group_wild),
         all_wildcard_platforms=frozenset(all_wild),
+        platforms=frozenset(platforms),
         allow=allow,
         deny=deny,
     )
@@ -451,34 +478,63 @@ def _matches_any(tool_name: str, patterns: Sequence[str]) -> bool:
 
 def _resolve_active_ceilings(
     policy: PolicyConfig, identity: ActorIdentity
-) -> tuple[list[ChatCeiling], str | None]:
-    """Return ``(active_ceilings, error_reason)`` for a gateway turn.
+) -> tuple[list[ChatCeiling], list[ChatCeiling], str | None]:
+    """Return ``(allow_ceilings, deny_ceilings, error_reason)`` for a gateway turn.
 
-    Specificity ladder (most specific tier wins):
-      1. Exact ``platform:chat_id`` ceilings
-      2. Group wildcard ``platform:group:*`` ceilings (only when ``identity.is_group_chat()``)
-      3. Platform wildcard ``platform:*`` ceilings
+    - If no configured ``chat_ceilings`` apply to ``identity.platform``, returns
+      ``([], [], None)`` so unrelated platforms (e.g. webhooks with long delivery
+      IDs) are not affected by another platform's ceilings.
+    - For ``allow``: most specific matching tier wins:
+        1. Exact ``platform:chat_id`` ceilings
+        2. Group wildcard ``platform:group:*`` ceilings (when ``identity.is_group_chat()``)
+        3. Platform wildcard ``platform:*`` ceilings
+    - For ``deny``: ALL matching tiers accumulate so a broader ceiling's explicit
+      ``deny`` is never silently dropped by a narrower ceiling's ``allow``.
     """
     if not policy.chat_ceilings or identity.source != "gateway":
-        return [], None
+        return [], [], None
     platform = identity.platform.lower()
     if not _is_valid_platform(platform):
-        return [], "invalid_chat_platform"
+        return [], [], "invalid_chat_platform"
+    platform_ceilings = [c for c in policy.chat_ceilings if c.applies_to_platform(platform)]
+    if not platform_ceilings:
+        return [], [], None
     if not _is_valid_runtime_id(identity.chat_id):
-        # Fail closed when chat ceilings are configured but the turn carries no valid chat_id.
-        return [], "missing_chat_id"
-
-    exact = [c for c in policy.chat_ceilings if c.matches_exact(platform, identity.chat_id)]
-    if exact:
-        return exact, None
+        # Fail closed when chat ceilings are configured for this platform but chat_id is missing/invalid.
+        return [], [], "missing_chat_id"
 
     is_group = identity.is_group_chat()
-    group_wild = [c for c in policy.chat_ceilings if c.matches_group_wildcard(platform, is_group)]
-    if group_wild:
-        return group_wild, None
+    exact = [c for c in platform_ceilings if c.matches_exact(platform, identity.chat_id)]
+    group_wild = [c for c in platform_ceilings if c.matches_group_wildcard(platform, is_group)]
+    all_wild = [c for c in platform_ceilings if c.matches_all_wildcard(platform)]
 
-    all_wild = [c for c in policy.chat_ceilings if c.matches_all_wildcard(platform)]
-    return all_wild, None
+    if exact:
+        allow_ceilings = exact
+    elif group_wild:
+        allow_ceilings = group_wild
+    else:
+        allow_ceilings = all_wild
+
+    # Deduplicate while preserving order for cumulative deny checks across all matching tiers.
+    seen: set[str] = set()
+    deny_ceilings: list[ChatCeiling] = []
+    for c in (*exact, *group_wild, *all_wild):
+        if c.name not in seen:
+            seen.add(c.name)
+            deny_ceilings.append(c)
+
+    return allow_ceilings, deny_ceilings, None
+
+
+def _matches_any_configured_deny(policy: PolicyConfig, tool_name: str) -> str | None:
+    """Return the first rule/ceiling name that explicitly denies *tool_name*, if any."""
+    for ceiling in policy.chat_ceilings:
+        if _matches_any(tool_name, ceiling.deny):
+            return ceiling.name
+    for rule in policy.rules:
+        if _matches_any(tool_name, rule.deny):
+            return rule.name
+    return None
 
 
 def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> Decision:
@@ -501,18 +557,19 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
         )
 
     # 2. Resolve active chat ceilings (for gateway turns).
-    active_ceilings, ceiling_err = _resolve_active_ceilings(policy, identity)
-    ceiling_names = tuple(c.name for c in active_ceilings)
+    allow_ceilings, deny_ceilings, ceiling_err = _resolve_active_ceilings(policy, identity)
+    ceiling_names = tuple(c.name for c in allow_ceilings)
 
-    # Explicit chat ceiling deny applies even outside guarded_tools.
-    for ceiling in active_ceilings:
+    # Explicit chat ceiling deny applies across ALL matching tiers even outside guarded_tools.
+    for ceiling in deny_ceilings:
         if _matches_any(tool_name, ceiling.deny):
+            matched_for_deny = tuple(dict.fromkeys((*ceiling_names, ceiling.name)))
             return Decision(
                 allowed=False,
                 reason="chat_ceiling_deny",
                 guarded=True,
                 deciding_rule=ceiling.name,
-                matched_ceilings=ceiling_names,
+                matched_ceilings=matched_for_deny,
                 block_message=(
                     f"BLOCKED by actor-gate: tool '{tool_name}' is denied in this chat "
                     f"(chat ceiling '{ceiling.name}')."
@@ -536,6 +593,26 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
             )
 
     if not _matches_any(tool_name, policy.guarded_tools):
+        # Prevent unverified/degraded turns (unbound, automation, worker, missing chat_id)
+        # from bypassing explicit per-actor or per-chat deny entries when guarded_tools is narrowed.
+        unverified_turn = (
+            ceiling_err is not None
+            or identity.source in ("unbound", "automation", "worker")
+            or (identity.source == "gateway" and not principals)
+        )
+        if unverified_turn:
+            denied_by = _matches_any_configured_deny(policy, tool_name)
+            if denied_by is not None:
+                return Decision(
+                    allowed=False,
+                    reason="unverified_turn_deny",
+                    guarded=True,
+                    deciding_rule=denied_by,
+                    block_message=(
+                        f"BLOCKED by actor-gate: tool '{tool_name}' has an explicit deny rule "
+                        "and cannot run on an unverified turn."
+                    ),
+                )
         return Decision(allowed=True, reason="unguarded_tool", guarded=False)
 
     if identity.source == "cron":
@@ -601,7 +678,7 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
             ),
         )
 
-    for ceiling in active_ceilings:
+    for ceiling in allow_ceilings:
         if not _matches_any(tool_name, ceiling.allow):
             return Decision(
                 allowed=False,

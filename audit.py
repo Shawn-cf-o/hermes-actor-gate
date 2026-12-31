@@ -74,9 +74,21 @@ class AuditLogger:
             with self._lock:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 self._rotate_if_needed(len(line), max_bytes=max_bytes, backup_count=backup_count)
-                with open(self._path, "ab") as fh:
-                    fh.write(line)
-                    fh.flush()
+                if os.name == "posix":
+                    fd = os.open(str(self._path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    try:
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, "ab") as fh:
+                            fd = -1
+                            fh.write(line)
+                            fh.flush()
+                    finally:
+                        if fd >= 0:
+                            os.close(fd)
+                else:
+                    with open(self._path, "ab") as fh:
+                        fh.write(line)
+                        fh.flush()
             return True
         except Exception as exc:
             now = time.monotonic()
