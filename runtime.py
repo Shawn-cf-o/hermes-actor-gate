@@ -1,16 +1,32 @@
-"""Runtime integration between Actor Gate policy evaluation and Hermes Agent."""
+"""Runtime integration between Actor Gate policy evaluation and Hermes Agent (v0.1.1).
+
+Security design:
+- Never performs blocking disk I/O during plugin ``register()``.
+- Reads Hermes config strictly via ``ConfigStore.active().read(on_error=OnReadError.RAISE, readonly=True)``
+  and rejects ``FailedConfigRead`` or missing/empty settings (fail-closed).
+- Reads external ``policy_file`` fresh on every call using ``O_NOFOLLOW`` +
+  regular-file & size checks + strict JSON (no duplicate keys, no NaN/Infinity),
+  eliminating stale-cache and race windows.
+- Never trusts process ``os.environ`` for human identity on ImportError or
+  unbound turns; detects background automation (``bound_turn_origin``), kanban,
+  and managed workers explicitly.
+- Loads policy BEFORE reading identity and re-verifies that the bound identity
+  did not change before allowing a guarded tool call.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
-from dataclasses import dataclass
+import stat
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .audit import AuditLogger
 from .policy import (
+    DEFAULT_AUDIT_BACKUP_COUNT,
+    DEFAULT_AUDIT_MAX_BYTES,
     ActorIdentity,
     Decision,
     PolicyConfig,
@@ -22,64 +38,111 @@ from .policy import (
 logger = logging.getLogger("hermes_actor_gate")
 
 _PLUGIN_ID = "actor-gate"
+_MAX_POLICY_FILE_BYTES = 256 * 1024  # 256 KiB
 
 
-@dataclass(frozen=True)
-class _FileCache:
-    path: Path
-    stat_key: tuple[int, int, int]
-    policy: PolicyConfig | None
-    error: str | None
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise PolicyValidationError(f"Duplicate JSON key {key!r} in policy_file")
+        obj[key] = value
+    return obj
+
+
+def _reject_non_standard_json_constant(token: str) -> Any:
+    raise PolicyValidationError(f"Invalid JSON constant {token!r} in policy_file")
+
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_standard_json_constant,
+    )
+
+
+def _is_managed_or_kanban_worker() -> bool:
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return True
+    try:
+        from agent.runtime_session_store import is_worker_process
+
+        if is_worker_process():
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def read_hermes_identity() -> ActorIdentity:
-    """Read the current turn's trusted identity from Hermes session ContextVars.
+    """Read the current turn's trusted identity strictly from Hermes ContextVars.
 
     Security notes:
-    - Uses ``bound_session_env`` when inside a gateway host
-      (``session_context_engaged() == True``) so ``/bg``, kanban workers, and
-      other unbound tasks NEVER inherit process-wide ``os.environ`` values and
-      NEVER appear as local CLI turns.
+    - Never falls back to ``os.environ`` for human/gateway identity on
+      ImportError or when ``session_context_engaged()`` is False.
+    - Explicitly classifies background automation wakes (``bound_turn_origin``),
+      kanban/managed workers, cron turns, true standalone local CLI turns, and
+      verified human gateway turns.
     - Reads ``HERMES_SESSION_ACTOR_ID`` exclusively as the actor; never falls
       back to ``HERMES_SESSION_USER_ID``.
     """
+    if _is_managed_or_kanban_worker():
+        return ActorIdentity(source="worker")
+
     try:
         from gateway.session_context import (
             bound_session_env,
+            bound_turn_origin,
             get_session_env,
             session_context_engaged,
         )
+    except Exception:
+        # Fail closed when Hermes session context is unavailable (e.g. isolated host or version mismatch).
+        return ActorIdentity(source="unbound")
 
-        engaged = bool(session_context_engaged())
-        reader = bound_session_env if engaged else get_session_env
-        cron_flag = (reader("HERMES_CRON_SESSION") or "").strip()
-        platform = (reader("HERMES_SESSION_PLATFORM") or "").strip().lower()
-        actor_id = (reader("HERMES_SESSION_ACTOR_ID") or "").strip()
-        user_id = (reader("HERMES_SESSION_USER_ID") or "").strip()
-        user_id_alt = (reader("HERMES_SESSION_USER_ID_ALT") or "").strip()
-        chat_type = (reader("HERMES_SESSION_CHAT_TYPE") or "").strip().lower()
-    except ImportError:
-        # Outside a Hermes runtime (e.g. unit tests without gateway module): fail closed.
-        engaged = True
-        cron_flag = (os.getenv("HERMES_CRON_SESSION") or "").strip()
-        platform = (os.getenv("HERMES_SESSION_PLATFORM") or "").strip().lower()
-        actor_id = (os.getenv("HERMES_SESSION_ACTOR_ID") or "").strip()
-        user_id = (os.getenv("HERMES_SESSION_USER_ID") or "").strip()
-        user_id_alt = (os.getenv("HERMES_SESSION_USER_ID_ALT") or "").strip()
-        chat_type = (os.getenv("HERMES_SESSION_CHAT_TYPE") or "").strip().lower()
+    engaged = bool(session_context_engaged())
+    reader = bound_session_env if engaged else get_session_env
 
+    session_source = (reader("HERMES_SESSION_SOURCE") or "").strip().lower()
+    if session_source == "kanban":
+        return ActorIdentity(source="worker")
+
+    cron_flag = (reader("HERMES_CRON_SESSION") or "").strip()
     if cron_flag == "1":
+        return ActorIdentity(source="cron")
+
+    turn_origin = bound_turn_origin() or ""
+    platform = (reader("HERMES_SESSION_PLATFORM") or "").strip().lower()
+    actor_id = reader("HERMES_SESSION_ACTOR_ID") or ""
+    user_id = reader("HERMES_SESSION_USER_ID") or ""
+    user_id_alt = reader("HERMES_SESSION_USER_ID_ALT") or ""
+    chat_type = (reader("HERMES_SESSION_CHAT_TYPE") or "").strip().lower()
+
+    if turn_origin:
         return ActorIdentity(
-            source="cron",
+            source="automation",
+            platform=platform,
+            actor_id=actor_id,
+            user_id=user_id,
+            user_id_alt=user_id_alt,
+            chat_type=chat_type,
+            turn_origin=str(turn_origin),
+        )
+
+    if not engaged:
+        # Outside a gateway host: never trust process env for gateway human identity.
+        # Only a clean standalone CLI invocation (no platform/actor env) qualifies as local_cli.
+        if not platform and not actor_id:
+            return ActorIdentity(source="local_cli")
+        return ActorIdentity(
+            source="unbound",
             platform=platform,
             actor_id=actor_id,
             user_id=user_id,
             user_id_alt=user_id_alt,
             chat_type=chat_type,
         )
-
-    if not engaged and not platform and not actor_id:
-        return ActorIdentity(source="local_cli")
 
     if platform and actor_id:
         return ActorIdentity(
@@ -101,84 +164,143 @@ def read_hermes_identity() -> ActorIdentity:
     )
 
 
-def _default_settings_loader(ctx: Any, plugin_id: str) -> Callable[[], Mapping[str, Any]]:
-    """Return a callable yielding the full settings mapping for strict validation."""
+def _extract_plugin_settings_strict(config: Any, plugin_id: str) -> Mapping[str, Any]:
+    """Strictly extract ``plugins.entries.<plugin_id>.settings`` from a Hermes config dict."""
+    try:
+        from hermes_cli.config_read_errors import FailedConfigRead
+
+        if isinstance(config, FailedConfigRead):
+            raise PolicyValidationError("Hermes config read returned FailedConfigRead (fail-closed)")
+    except ImportError:
+        pass
+
+    if not isinstance(config, Mapping):
+        raise PolicyValidationError(f"Hermes config must be a mapping, got {type(config).__name__}")
+
+    plugins = config.get("plugins")
+    if plugins is None:
+        raise PolicyValidationError("Hermes config missing 'plugins' section")
+    if not isinstance(plugins, Mapping):
+        raise PolicyValidationError(f"Hermes config 'plugins' must be a mapping, got {type(plugins).__name__}")
+
+    entries = plugins.get("entries")
+    if entries is not None:
+        if not isinstance(entries, Mapping):
+            raise PolicyValidationError(
+                f"Hermes config 'plugins.entries' must be a mapping, got {type(entries).__name__}"
+            )
+        if plugin_id in entries:
+            entry = entries[plugin_id]
+            if not isinstance(entry, Mapping):
+                raise PolicyValidationError(
+                    f"plugins.entries.{plugin_id} must be a mapping, got {type(entry).__name__}"
+                )
+            if "settings" in entry:
+                raw_settings = entry["settings"]
+                if not isinstance(raw_settings, Mapping):
+                    raise PolicyValidationError(
+                        f"plugins.entries.{plugin_id}.settings must be a mapping, got {type(raw_settings).__name__}"
+                    )
+                return raw_settings
+            if "config" in entry:
+                raw_cfg = entry["config"]
+                if not isinstance(raw_cfg, Mapping):
+                    raise PolicyValidationError(
+                        f"plugins.entries.{plugin_id}.config must be a mapping, got {type(raw_cfg).__name__}"
+                    )
+                return raw_cfg
+            raise PolicyValidationError(f"plugins.entries.{plugin_id} has neither 'settings' nor 'config'")
+
+    if plugin_id in plugins:
+        section = plugins[plugin_id]
+        if not isinstance(section, Mapping):
+            raise PolicyValidationError(
+                f"plugins.{plugin_id} must be a mapping, got {type(section).__name__}"
+            )
+        return section
+
+    raise PolicyValidationError(f"No settings configured for plugin {plugin_id!r}")
+
+
+def _strict_hermes_settings_loader(plugin_id: str) -> Callable[[], Mapping[str, Any]]:
+    """Load plugin settings using Hermes's fail-closed ConfigStore (OnReadError.RAISE)."""
 
     def _load() -> Mapping[str, Any]:
-        # Prefer reading the full entry settings mapping so unknown keys are caught.
-        try:
-            from hermes_cli import plugins as plugins_facade
+        from hermes_cli.config_store import ConfigStore, OnReadError
 
-            config = plugins_facade.load_config_readonly() or {}
-            entry = plugins_facade._plugin_settings_entry(config, plugin_id) or {}
-            raw = entry.get("settings")
-            if raw is None:
-                raw = entry.get("config")
-            if raw is not None:
-                if not isinstance(raw, Mapping):
-                    raise PolicyValidationError(
-                        f"plugins.entries.{plugin_id}.settings must be a mapping, got {type(raw).__name__}"
-                    )
-                return raw
-            plugins_section = config.get("plugins")
-            if isinstance(plugins_section, Mapping) and plugin_id in plugins_section:
-                section = plugins_section[plugin_id]
-                if not isinstance(section, Mapping):
-                    raise PolicyValidationError(
-                        f"plugins.{plugin_id} must be a mapping, got {type(section).__name__}"
-                    )
-                return section
-            return {}
-        except PolicyValidationError:
-            raise
-        except Exception:
-            # Fallback to ctx.get_config when running against a stubbed PluginContext
-            # (e.g. hermes plugins validate or unit tests).
-            get_cfg = getattr(ctx, "get_config", None)
-            if not callable(get_cfg):
-                return {}
-            sentinel = object()
-            collected: dict[str, Any] = {}
-            for key in (
-                "policy_file",
-                "guarded_tools",
-                "deny_tools",
-                "cron_allow",
-                "allow_local_cli",
-                "rules",
-                "audit",
-                "audit_fail_closed",
-                "audit_max_bytes",
-                "audit_backup_count",
-            ):
-                val = get_cfg(key, sentinel)
-                if val is not sentinel:
-                    collected[key] = val
-            return collected
+        config = ConfigStore.active().read(on_error=OnReadError.RAISE, readonly=True)
+        return _extract_plugin_settings_strict(config, plugin_id)
 
     return _load
 
 
-def _default_audit_path(ctx: Any, plugin_id: str) -> Path:
+def _resolve_audit_logger(ctx: Any, plugin_id: str) -> tuple[AuditLogger | None, str]:
+    """Resolve a deterministic per-process audit log path without silent multi-layer fallbacks."""
     data_dir = getattr(ctx, "data_dir", None)
     if callable(data_dir):
         try:
-            return Path(data_dir()) / "audit.jsonl"
-        except Exception:
-            pass
-    elif isinstance(data_dir, (str, Path)):
-        return Path(data_dir) / "audit.jsonl"
+            base = Path(data_dir())
+            return AuditLogger.for_directory(base), str(base)
+        except Exception as exc:
+            return None, f"error:{exc}"
+    if isinstance(data_dir, (str, Path)):
+        base = Path(data_dir)
+        return AuditLogger.for_directory(base), str(base)
     try:
         from hermes_constants import get_hermes_home
 
-        return Path(get_hermes_home()) / "plugin-data" / plugin_id / "audit.jsonl"
-    except Exception:
-        hermes_home = Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes"))
-        return hermes_home / "plugin-data" / plugin_id / "audit.jsonl"
+        base = Path(get_hermes_home()) / "plugin-data" / plugin_id
+        return AuditLogger.for_directory(base), str(base)
+    except Exception as exc:
+        return None, f"unavailable:{exc}"
+
+
+def _read_regular_policy_file(raw_path: str) -> Mapping[str, Any]:
+    """Open and parse an external JSON policy file safely without following symlinks."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise PolicyValidationError("policy_file path must be a non-empty string")
+    if "\x00" in raw_path:
+        raise PolicyValidationError("policy_file path must not contain NUL bytes")
+
+    path = Path(raw_path.strip()).expanduser()
+    if not path.is_absolute():
+        raise PolicyValidationError(f"policy_file must be an absolute path, got {raw_path!r}")
+
+    # Reject symlinks explicitly before open, and also use O_NOFOLLOW when available.
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode):
+        raise PolicyValidationError(f"policy_file must not be a symlink: {path}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise PolicyValidationError(f"policy_file must be a regular file: {path}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise PolicyValidationError(f"policy_file is not a regular file: {path}")
+        if fst.st_size > _MAX_POLICY_FILE_BYTES:
+            raise PolicyValidationError(
+                f"policy_file exceeds max size ({_MAX_POLICY_FILE_BYTES} bytes): {fst.st_size}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1  # ownership transferred to file handle
+            raw_bytes = fh.read(_MAX_POLICY_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw_bytes) > _MAX_POLICY_FILE_BYTES:
+        raise PolicyValidationError(f"policy_file grew beyond max size ({_MAX_POLICY_FILE_BYTES} bytes)")
+
+    doc = _strict_json_loads(raw_bytes.decode("utf-8"))
+    if not isinstance(doc, Mapping):
+        raise PolicyValidationError(f"policy_file root must be a JSON object, got {type(doc).__name__}")
+    return doc
 
 
 class ActorGateRuntime:
-    """Stateful runtime wrapper holding the lock-free file cache and audit logger."""
+    """Stateless-policy runtime wrapper with strict fail-closed loading and audit logging."""
 
     def __init__(
         self,
@@ -186,86 +308,77 @@ class ActorGateRuntime:
         settings_loader: Callable[[], Mapping[str, Any]],
         identity_reader: Callable[[], ActorIdentity] = read_hermes_identity,
         audit_logger: AuditLogger | None = None,
+        audit_path_display: str = "disabled",
     ) -> None:
         self._settings_loader = settings_loader
         self._identity_reader = identity_reader
         self._audit = audit_logger
-        self._file_cache: _FileCache | None = None
+        self._audit_path_display = audit_path_display
+
+    @property
+    def audit_path_display(self) -> str:
+        if self._audit is not None:
+            return str(self._audit.path)
+        return self._audit_path_display
 
     @classmethod
     def from_context(cls, ctx: Any) -> "ActorGateRuntime":
         plugin_id = str(getattr(ctx, "plugin_id", "") or _PLUGIN_ID)
+        audit_logger, display = _resolve_audit_logger(ctx, plugin_id)
         return cls(
-            settings_loader=_default_settings_loader(ctx, plugin_id),
+            settings_loader=_strict_hermes_settings_loader(plugin_id),
             identity_reader=read_hermes_identity,
-            audit_logger=AuditLogger(_default_audit_path(ctx, plugin_id)),
+            audit_logger=audit_logger,
+            audit_path_display=display,
         )
-
-    def _load_policy_file(self, raw_path: str) -> tuple[PolicyConfig | None, str | None]:
-        path = Path(raw_path).expanduser()
-        if not path.is_absolute():
-            return None, f"policy_file must be an absolute path, got {raw_path!r}"
-        try:
-            st = path.stat()
-        except OSError as exc:
-            return None, f"cannot stat policy_file {path}: {exc}"
-        stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
-        cached = self._file_cache
-        if cached is not None and cached.path == path and cached.stat_key == stat_key:
-            return cached.policy, cached.error
-        try:
-            raw_doc = json.loads(path.read_text(encoding="utf-8"))
-            parsed = parse_policy(raw_doc)
-            self._file_cache = _FileCache(path=path, stat_key=stat_key, policy=parsed, error=None)
-            return parsed, None
-        except Exception as exc:
-            err = f"invalid policy_file {path}: {exc}"
-            self._file_cache = _FileCache(path=path, stat_key=stat_key, policy=None, error=err)
-            return None, err
 
     def load_policy(self) -> tuple[PolicyConfig | None, str | None]:
-        """Load and validate the active policy without holding any lock across I/O."""
+        """Load and validate the active policy fresh on each call, fully wrapped in exception handling."""
         try:
             raw_settings = self._settings_loader()
-            base = parse_policy(raw_settings)
+            if not isinstance(raw_settings, Mapping):
+                raise PolicyValidationError(
+                    f"Policy settings must be a mapping, got {type(raw_settings).__name__}"
+                )
+            if not raw_settings:
+                raise PolicyValidationError("Policy settings are empty; configure explicit rules or policy_file")
+
+            if "policy_file" in raw_settings:
+                raw_file = raw_settings["policy_file"]
+                if not isinstance(raw_file, str):
+                    raise PolicyValidationError(
+                        f"'policy_file' must be a string, got {type(raw_file).__name__}"
+                    )
+                if raw_file.strip():
+                    extra_keys = sorted(k for k in raw_settings.keys() if k != "policy_file")
+                    if extra_keys:
+                        raise PolicyValidationError(
+                            "Do not combine 'policy_file' with inline settings "
+                            f"({', '.join(extra_keys)})"
+                        )
+                    doc = _read_regular_policy_file(raw_file)
+                    return parse_policy(doc, allow_policy_file_pointer=False), None
+                # Empty policy_file string -> strip it and validate inline settings strictly.
+                inline_only = {k: v for k, v in raw_settings.items() if k != "policy_file"}
+                return parse_policy(inline_only, allow_policy_file_pointer=False), None
+
+            return parse_policy(raw_settings, allow_policy_file_pointer=False), None
         except Exception as exc:
-            return None, f"invalid plugin settings: {exc}"
-
-        raw_file = raw_settings.get("policy_file", "")
-        if isinstance(raw_file, str) and raw_file.strip():
-            return self._load_policy_file(raw_file.strip())
-        return base, None
-
-    def log_startup_status(self) -> None:
-        policy, error = self.load_policy()
-        audit_path = str(self._audit.path) if self._audit is not None else "disabled"
-        if error is not None or policy is None:
-            logger.error(
-                "actor-gate: INVALID POLICY on startup (%s); ALL tool calls will be BLOCKED (fail-closed).",
-                error,
-            )
-            return
-        logger.info(
-            "actor-gate: active (guarded=%d, deny=%d, rules=%d, cron_allow=%d, allow_local_cli=%s, audit=%s)",
-            len(policy.guarded_tools),
-            len(policy.deny_tools),
-            len(policy.rules),
-            len(policy.cron_allow),
-            policy.allow_local_cli,
-            audit_path if policy.audit else "off",
-        )
+            return None, f"{type(exc).__name__}: {exc}"
 
     def pre_tool_call(
         self,
-        tool_name: str = "",
+        tool_name: Any = "",
         args: Any = None,  # intentionally unused — arguments are never logged or trusted
         **_: Any,
     ) -> dict[str, str] | None:
         """Hermes ``pre_tool_call`` hook. Returns ``None`` to allow or ``{"action": "block", ...}``."""
         del args
         try:
-            identity = self._identity_reader()
+            # Load policy BEFORE snapshotting identity to narrow mid-turn steer windows.
             policy, error = self.load_policy()
+            identity = self._identity_reader()
+
             if error is not None or policy is None:
                 logger.error("actor-gate: failing closed for %r: %s", tool_name, error)
                 decision = Decision(
@@ -274,37 +387,67 @@ class ActorGateRuntime:
                     guarded=True,
                     block_message=(
                         f"BLOCKED by actor-gate: policy configuration is invalid; "
-                        f"'{tool_name}' cannot run until the operator fixes the policy."
+                        f"tool cannot run until the operator fixes the policy."
                     ),
                 )
                 if self._audit is not None:
                     self._audit.record(
                         identity=identity,
-                        tool_name=str(tool_name or ""),
+                        tool_name=tool_name,
                         decision=decision,
-                        max_bytes=10 * 1024 * 1024,
-                        backup_count=5,
+                        max_bytes=DEFAULT_AUDIT_MAX_BYTES,
+                        backup_count=DEFAULT_AUDIT_BACKUP_COUNT,
                     )
                 return {"action": "block", "message": decision.block_message}
 
             decision = evaluate(policy, identity, tool_name)
 
-            if decision.guarded and policy.audit and self._audit is not None:
-                wrote = self._audit.record(
-                    identity=identity,
-                    tool_name=str(tool_name or ""),
-                    decision=decision,
-                    max_bytes=policy.audit_max_bytes,
-                    backup_count=policy.audit_backup_count,
-                )
-                if not wrote and decision.allowed and policy.audit_fail_closed:
-                    return {
-                        "action": "block",
-                        "message": (
-                            f"BLOCKED by actor-gate: audit log write failed for '{tool_name}' "
-                            "(audit_fail_closed=true)."
+            # Re-verify bound identity right before allowing a guarded tool call.
+            if decision.allowed and decision.guarded:
+                rechecked = self._identity_reader()
+                if rechecked != identity:
+                    logger.warning(
+                        "actor-gate: identity changed mid-evaluation (%s -> %s); failing closed",
+                        identity.source,
+                        rechecked.source,
+                    )
+                    identity = rechecked
+                    decision = Decision(
+                        allowed=False,
+                        reason="identity_changed",
+                        guarded=True,
+                        block_message=(
+                            "BLOCKED by actor-gate: sender identity changed during authorization "
+                            "(fail-closed)."
                         ),
-                    }
+                    )
+
+            if decision.guarded and policy.audit:
+                if self._audit is None:
+                    if decision.allowed and policy.audit_fail_closed:
+                        return {
+                            "action": "block",
+                            "message": (
+                                "BLOCKED by actor-gate: audit logger unavailable "
+                                "(audit_fail_closed=true)."
+                            ),
+                        }
+                else:
+                    wrote = self._audit.record(
+                        identity=identity,
+                        tool_name=tool_name,
+                        decision=decision,
+                        max_bytes=policy.audit_max_bytes,
+                        backup_count=policy.audit_backup_count,
+                    )
+                    if not wrote and decision.allowed and policy.audit_fail_closed:
+                        return {
+                            "action": "block",
+                            "message": (
+                                "BLOCKED by actor-gate: audit log write failed "
+                                "(audit_fail_closed=true)."
+                            ),
+                        }
 
             if decision.allowed:
                 return None
@@ -313,8 +456,5 @@ class ActorGateRuntime:
             logger.exception("actor-gate: unexpected error evaluating %r: %s", tool_name, exc)
             return {
                 "action": "block",
-                "message": (
-                    f"BLOCKED by actor-gate: internal policy evaluation error while checking '{tool_name}' "
-                    "(fail-closed)."
-                ),
+                "message": "BLOCKED by actor-gate: internal policy evaluation error (fail-closed).",
             }

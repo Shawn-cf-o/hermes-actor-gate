@@ -1,12 +1,15 @@
-"""Pure, strict policy parsing and evaluation for Actor Gate.
+"""Pure, strict policy parsing and evaluation for Actor Gate (v0.1.1).
 
 Design invariants:
-- Fail closed on any schema, type, or unknown-field error.
-- Never grant implicit owner access to empty/unbound identities.
+- Fail closed on any schema, type, duplicate-key, or unknown-field error.
+- Empty or missing policy settings are invalid (never silently drop guards).
+- Case-sensitive tool pattern matching matching Hermes's real tool registry.
+- Never grant implicit owner access to empty/unbound/automation/worker turns.
 - Only consult ``user_id_alt`` (e.g. Feishu ``union_id``) when ``actor_id`` is
-  non-empty and equals the route ``user_id``, preventing cross-user privilege
-  bleed in shared threads or queued/interrupted turns.
-- Deny always overrides allow; unlisted guarded tools are denied by default.
+  non-empty and equals the exact raw route ``user_id``, preventing cross-user
+  privilege bleed in shared threads or queued/interrupted turns.
+- Global ``deny_tools`` and per-rule ``deny`` always override ``allow``, even
+  for tools outside ``guarded_tools``.
 """
 
 from __future__ import annotations
@@ -16,13 +19,15 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-DEFAULT_GUARDED_TOOLS: tuple[str, ...] = ("mcp__*",)
+DEFAULT_GUARDED_TOOLS: tuple[str, ...] = ("*",)
 DEFAULT_AUDIT_MAX_BYTES = 10 * 1024 * 1024
+MAX_AUDIT_MAX_BYTES = 100 * 1024 * 1024
 DEFAULT_AUDIT_BACKUP_COUNT = 5
+MAX_AUDIT_BACKUP_COUNT = 50
+MAX_ID_LENGTH = 256
 
-_KNOWN_POLICY_KEYS = frozenset(
+_INLINE_POLICY_KEYS = frozenset(
     {
-        "policy_file",
         "guarded_tools",
         "deny_tools",
         "cron_allow",
@@ -34,43 +39,61 @@ _KNOWN_POLICY_KEYS = frozenset(
         "audit_backup_count",
     }
 )
+_KNOWN_POLICY_KEYS = frozenset({"policy_file"}) | _INLINE_POLICY_KEYS
 _KNOWN_RULE_KEYS = frozenset({"name", "ids", "allow", "deny"})
-_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f]")
 
 
 class PolicyValidationError(ValueError):
     """Raised when policy configuration has invalid types, values, or unknown keys."""
 
 
+def _is_valid_runtime_id(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= MAX_ID_LENGTH
+        and value == value.strip()
+        and _CONTROL_OR_SPACE_RE.search(value) is None
+    )
+
+
+def _is_valid_platform(value: str) -> bool:
+    return isinstance(value, str) and bool(_PLATFORM_RE.match(value))
+
+
 @dataclass(frozen=True)
 class ActorIdentity:
     """Trusted turn identity snapshot extracted from Hermes ContextVars."""
 
-    source: str  # "gateway" | "cron" | "local_cli" | "unbound"
+    source: str  # "gateway" | "cron" | "local_cli" | "automation" | "worker" | "unbound"
     platform: str = ""
     actor_id: str = ""
     user_id: str = ""
     user_id_alt: str = ""
     chat_type: str = ""
+    turn_origin: str = ""
 
     def candidate_principals(self) -> tuple[str, ...]:
         """Return ``platform:id`` principals trusted for this turn's actor.
 
         ``user_id_alt`` belongs to the session route user rather than the turn
-        actor. It is included ONLY when ``actor_id`` is non-empty and matches
-        ``user_id`` exactly; otherwise a second speaker in a shared thread
+        actor. It is included ONLY when ``actor_id`` is valid and equals the
+        exact raw ``user_id``; otherwise a second speaker in a shared thread
         could inherit the original speaker's ``union_id``.
         """
         if self.source != "gateway":
             return ()
-        platform = self.platform.strip().lower()
-        actor = self.actor_id.strip()
-        if not platform or not actor:
+        platform = self.platform.lower()
+        if not _is_valid_platform(platform) or not _is_valid_runtime_id(self.actor_id):
             return ()
-        principals = [f"{platform}:{actor}"]
-        alt = self.user_id_alt.strip()
-        if alt and actor == self.user_id.strip() and alt != actor:
-            principals.append(f"{platform}:{alt}")
+        principals = [f"{platform}:{self.actor_id}"]
+        if (
+            self.actor_id == self.user_id
+            and _is_valid_runtime_id(self.user_id_alt)
+            and self.user_id_alt != self.actor_id
+        ):
+            principals.append(f"{platform}:{self.user_id_alt}")
         return tuple(principals)
 
 
@@ -116,6 +139,7 @@ class Decision:
     allowed: bool
     reason: str
     guarded: bool
+    deciding_rule: str = ""
     matched_rules: tuple[str, ...] = ()
     block_message: str = ""
 
@@ -126,12 +150,11 @@ def _require_bool(raw: Any, field: str) -> bool:
     return raw
 
 
-def _require_int(raw: Any, field: str, *, minimum: int) -> int:
-    # bool is a subclass of int in Python; reject it explicitly.
+def _require_int(raw: Any, field: str, *, minimum: int, maximum: int) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise PolicyValidationError(f"'{field}' must be an integer, got {type(raw).__name__}")
-    if raw < minimum:
-        raise PolicyValidationError(f"'{field}' must be >= {minimum}, got {raw}")
+    if raw < minimum or raw > maximum:
+        raise PolicyValidationError(f"'{field}' must be between {minimum} and {maximum}, got {raw}")
     return raw
 
 
@@ -142,14 +165,15 @@ def _require_pattern_list(raw: Any, field: str) -> tuple[str, ...]:
     for idx, item in enumerate(raw):
         if not isinstance(item, str):
             raise PolicyValidationError(f"'{field}[{idx}]' must be a string, got {type(item).__name__}")
-        cleaned = item.strip().lower()
-        if not cleaned:
-            raise PolicyValidationError(f"'{field}[{idx}]' must not be empty")
-        if cleaned.startswith("@"):
+        if not item or item != item.strip() or _CONTROL_OR_SPACE_RE.search(item) is not None:
+            raise PolicyValidationError(
+                f"'{field}[{idx}]' must be a non-empty tool pattern without whitespace/control chars: {item!r}"
+            )
+        if item.startswith("@"):
             raise PolicyValidationError(
                 f"'{field}[{idx}]' uses unsupported group alias {item!r}; list explicit tool names or globs"
             )
-        patterns.append(cleaned)
+        patterns.append(item)
     return tuple(patterns)
 
 
@@ -157,20 +181,20 @@ def _parse_principal_entry(raw: Any, field: str) -> tuple[str | None, str | None
     """Return ``(exact_principal, None)`` or ``(None, wildcard_platform)``."""
     if not isinstance(raw, str):
         raise PolicyValidationError(f"'{field}' must be a string, got {type(raw).__name__}")
-    cleaned = raw.strip()
-    if not cleaned or ":" not in cleaned:
+    if not raw or raw != raw.strip() or ":" not in raw:
         raise PolicyValidationError(
-            f"'{field}' must use 'platform:id' format (e.g. 'feishu:ou_xxx'), got {raw!r}"
+            f"'{field}' must use 'platform:id' format without surrounding whitespace (e.g. 'feishu:ou_xxx'), got {raw!r}"
         )
-    platform_raw, _, ident = cleaned.partition(":")
-    platform = platform_raw.strip().lower()
-    ident = ident.strip()
-    if not _PLATFORM_RE.match(platform):
+    platform_raw, _, ident = raw.partition(":")
+    platform = platform_raw.lower()
+    if not _is_valid_platform(platform):
         raise PolicyValidationError(f"'{field}' has invalid platform {platform_raw!r}")
     if not ident:
         raise PolicyValidationError(f"'{field}' has empty id after ':'")
     if ident == "*":
         return None, platform
+    if not _is_valid_runtime_id(ident):
+        raise PolicyValidationError(f"'{field}' has invalid id {ident!r}")
     if "*" in ident or "?" in ident or "[" in ident:
         raise PolicyValidationError(
             f"'{field}' only allows exact IDs or 'platform:*', not partial wildcard {ident!r}"
@@ -178,7 +202,7 @@ def _parse_principal_entry(raw: Any, field: str) -> tuple[str | None, str | None
     return f"{platform}:{ident}", None
 
 
-def _parse_rule(raw: Any, index: int) -> ActorRule:
+def _parse_rule(raw: Any, index: int, seen_names: set[str]) -> ActorRule:
     prefix = f"rules[{index}]"
     if not isinstance(raw, Mapping):
         raise PolicyValidationError(f"'{prefix}' must be a mapping, got {type(raw).__name__}")
@@ -190,6 +214,9 @@ def _parse_rule(raw: Any, index: int) -> ActorRule:
     if not isinstance(raw_name, str) or not raw_name.strip():
         raise PolicyValidationError(f"'{prefix}.name' must be a non-empty string")
     name = raw_name.strip()
+    if name in seen_names:
+        raise PolicyValidationError(f"Duplicate rule name {name!r} at '{prefix}'")
+    seen_names.add(name)
 
     if "ids" not in raw:
         raise PolicyValidationError(f"'{prefix}.ids' is required")
@@ -220,23 +247,35 @@ def _parse_rule(raw: Any, index: int) -> ActorRule:
     )
 
 
-def parse_policy(raw: Any) -> PolicyConfig:
+def parse_policy(raw: Any, *, allow_policy_file_pointer: bool = False) -> PolicyConfig:
     """Strictly parse and validate a policy mapping.
 
-    Raises :class:`PolicyValidationError` on any unknown key or invalid type so
-    the caller fails closed rather than silently weakening enforcement.
+    Raises :class:`PolicyValidationError` on empty settings, unknown keys,
+    contradictory options, or invalid types so callers fail closed rather than
+    silently weakening enforcement.
     """
     if not isinstance(raw, Mapping):
         raise PolicyValidationError(f"Policy settings must be a mapping, got {type(raw).__name__}")
+    if not raw:
+        raise PolicyValidationError("Policy settings are empty; configure explicit rules or policy_file")
 
-    unknown = sorted(set(raw.keys()) - _KNOWN_POLICY_KEYS)
+    allowed_keys = _KNOWN_POLICY_KEYS if allow_policy_file_pointer else _INLINE_POLICY_KEYS
+    unknown = sorted(set(raw.keys()) - allowed_keys)
     if unknown:
         raise PolicyValidationError(f"Unknown policy key(s): {', '.join(unknown)}")
 
-    if "policy_file" in raw and not isinstance(raw["policy_file"], str):
-        raise PolicyValidationError(
-            f"'policy_file' must be a string, got {type(raw['policy_file']).__name__}"
-        )
+    if "policy_file" in raw:
+        pf = raw["policy_file"]
+        if not isinstance(pf, str):
+            raise PolicyValidationError(f"'policy_file' must be a string, got {type(pf).__name__}")
+        if pf.strip():
+            conflict = sorted(set(raw.keys()) & _INLINE_POLICY_KEYS)
+            if conflict:
+                raise PolicyValidationError(
+                    "Do not combine 'policy_file' with inline policy keys "
+                    f"({', '.join(conflict)}); place all policy fields inside the file"
+                )
+            raise PolicyValidationError("Internal: policy_file pointer must be resolved before parse_policy")
 
     guarded_tools = (
         _require_pattern_list(raw["guarded_tools"], "guarded_tools")
@@ -255,7 +294,8 @@ def parse_policy(raw: Any) -> PolicyConfig:
     raw_rules = raw.get("rules", [])
     if not isinstance(raw_rules, list):
         raise PolicyValidationError(f"'rules' must be a list, got {type(raw_rules).__name__}")
-    rules = tuple(_parse_rule(item, idx) for idx, item in enumerate(raw_rules))
+    seen_names: set[str] = set()
+    rules = tuple(_parse_rule(item, idx, seen_names) for idx, item in enumerate(raw_rules))
 
     audit = _require_bool(raw["audit"], "audit") if "audit" in raw else True
     audit_fail_closed = (
@@ -263,13 +303,21 @@ def parse_policy(raw: Any) -> PolicyConfig:
         if "audit_fail_closed" in raw
         else False
     )
+    if audit_fail_closed and not audit:
+        raise PolicyValidationError("Contradictory config: 'audit_fail_closed: true' requires 'audit: true'")
+
     audit_max_bytes = (
-        _require_int(raw["audit_max_bytes"], "audit_max_bytes", minimum=1024)
+        _require_int(raw["audit_max_bytes"], "audit_max_bytes", minimum=1024, maximum=MAX_AUDIT_MAX_BYTES)
         if "audit_max_bytes" in raw
         else DEFAULT_AUDIT_MAX_BYTES
     )
     audit_backup_count = (
-        _require_int(raw["audit_backup_count"], "audit_backup_count", minimum=0)
+        _require_int(
+            raw["audit_backup_count"],
+            "audit_backup_count",
+            minimum=0,
+            maximum=MAX_AUDIT_BACKUP_COUNT,
+        )
         if "audit_backup_count" in raw
         else DEFAULT_AUDIT_BACKUP_COUNT
     )
@@ -287,23 +335,22 @@ def parse_policy(raw: Any) -> PolicyConfig:
     )
 
 
-def _matches_any(tool_name_lower: str, patterns: Sequence[str]) -> bool:
-    return any(fnmatch.fnmatchcase(tool_name_lower, pat) for pat in patterns)
+def _matches_any(tool_name: str, patterns: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatchcase(tool_name, pat) for pat in patterns)
 
 
-def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: str) -> Decision:
+def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> Decision:
     """Evaluate whether *identity* may execute *tool_name* under *policy*."""
-    normalized_tool = str(tool_name or "").strip().lower()
-    if not normalized_tool:
+    if not isinstance(tool_name, str) or not tool_name or tool_name != tool_name.strip():
         return Decision(
             allowed=False,
-            reason="empty_tool_name",
+            reason="invalid_tool_name",
             guarded=True,
-            block_message="BLOCKED by actor-gate: empty tool name.",
+            block_message="BLOCKED by actor-gate: invalid or empty tool name.",
         )
 
-    # Global deny applies even if a tool is outside guarded_tools.
-    if _matches_any(normalized_tool, policy.deny_tools):
+    # 1. Global deny applies regardless of guarded_tools.
+    if _matches_any(tool_name, policy.deny_tools):
         return Decision(
             allowed=False,
             reason="global_deny",
@@ -311,11 +358,27 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: str) -> D
             block_message=f"BLOCKED by actor-gate: tool '{tool_name}' is denied by global policy.",
         )
 
-    if not _matches_any(normalized_tool, policy.guarded_tools):
+    # 2. Per-actor explicit deny ALSO applies even if the tool is outside guarded_tools,
+    #    so a rule with deny: ["*"] genuinely blocks every tool for that caller.
+    principals = identity.candidate_principals()
+    matched = [rule for rule in policy.rules if rule.matches_principals(principals)] if principals else []
+    matched_names = tuple(rule.name for rule in matched)
+    for rule in matched:
+        if _matches_any(tool_name, rule.deny):
+            return Decision(
+                allowed=False,
+                reason="rule_deny",
+                guarded=True,
+                deciding_rule=rule.name,
+                matched_rules=matched_names,
+                block_message=f"BLOCKED by actor-gate: caller is denied access to '{tool_name}'.",
+            )
+
+    if not _matches_any(tool_name, policy.guarded_tools):
         return Decision(allowed=True, reason="unguarded_tool", guarded=False)
 
     if identity.source == "cron":
-        if _matches_any(normalized_tool, policy.cron_allow):
+        if _matches_any(tool_name, policy.cron_allow):
             return Decision(allowed=True, reason="cron_allow", guarded=True)
         return Decision(
             allowed=False,
@@ -334,7 +397,26 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: str) -> D
             block_message=f"BLOCKED by actor-gate: tool '{tool_name}' is denied for local CLI turns.",
         )
 
-    if identity.source != "gateway":
+    if identity.source == "automation":
+        return Decision(
+            allowed=False,
+            reason="automation_denied",
+            guarded=True,
+            block_message=(
+                f"BLOCKED by actor-gate: tool '{tool_name}' is denied for background automation turns "
+                f"(origin={identity.turn_origin or 'unknown'})."
+            ),
+        )
+
+    if identity.source == "worker":
+        return Decision(
+            allowed=False,
+            reason="worker_denied",
+            guarded=True,
+            block_message=f"BLOCKED by actor-gate: tool '{tool_name}' is denied for worker/kanban turns.",
+        )
+
+    if identity.source != "gateway" or not principals:
         return Decision(
             allowed=False,
             reason="unbound_actor",
@@ -345,20 +427,6 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: str) -> D
             ),
         )
 
-    principals = identity.candidate_principals()
-    if not principals:
-        return Decision(
-            allowed=False,
-            reason="missing_actor_id",
-            guarded=True,
-            block_message=(
-                f"BLOCKED by actor-gate: tool '{tool_name}' requires a verified sender identity "
-                "(missing actor_id)."
-            ),
-        )
-
-    matched = [rule for rule in policy.rules if rule.matches_principals(principals)]
-    matched_names = tuple(rule.name for rule in matched)
     if not matched:
         return Decision(
             allowed=False,
@@ -367,23 +435,13 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: str) -> D
             block_message=f"BLOCKED by actor-gate: caller is not authorized to use '{tool_name}'.",
         )
 
-    # Deny always overrides allow across all matching rules.
     for rule in matched:
-        if _matches_any(normalized_tool, rule.deny):
-            return Decision(
-                allowed=False,
-                reason="rule_deny",
-                guarded=True,
-                matched_rules=matched_names,
-                block_message=f"BLOCKED by actor-gate: caller is denied access to '{tool_name}'.",
-            )
-
-    for rule in matched:
-        if _matches_any(normalized_tool, rule.allow):
+        if _matches_any(tool_name, rule.allow):
             return Decision(
                 allowed=True,
                 reason="rule_allow",
                 guarded=True,
+                deciding_rule=rule.name,
                 matched_rules=matched_names,
             )
 

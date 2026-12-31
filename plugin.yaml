@@ -1,8 +1,8 @@
 name: actor-gate
-version: "0.1.0"
+version: "0.1.1"
 manifest_version: 2
 api_version: 1
-description: "Fail-closed per-actor tool and MCP access control for Hermes Agent. Enforces static allow/deny rules in pre_tool_call using HERMES_SESSION_ACTOR_ID (never falling back to USER_ID or granting implicit owner to unbound gateway tasks), with strict config validation and JSONL audit logging."
+description: "Fail-closed per-actor tool and MCP access control for Hermes Agent. Enforces static allow/deny rules in pre_tool_call using HERMES_SESSION_ACTOR_ID (never falling back to USER_ID, never trusting process env for human identity, and blocking unbound/automation turns), with strict config validation and per-process JSONL audit logging."
 author: "Shawn-cf-o"
 license: MIT
 homepage: https://github.com/Shawn-cf-o/hermes-actor-gate
@@ -18,50 +18,50 @@ config_schema:
     type: str
     default: ""
     label: "External JSON policy file"
-    description: "Optional absolute path to a JSON file containing policy settings. When set, the file is reloaded on stat change and all policy fields are read from it."
+    description: "Optional absolute path to a regular JSON file containing policy settings. Must not be combined with inline policy keys."
   guarded_tools:
     type: list
     default:
-      - "mcp__*"
+      - "*"
     label: "Guarded tool patterns"
-    description: "Case-insensitive fnmatch patterns of tools governed by this gate (default: [\"mcp__*\"]). Include high-risk built-in tools like terminal/execute_code on local-backend hosts."
+    description: "Case-sensitive fnmatch patterns of tools governed by this gate (default: [\"*\"] = default-deny all tools)."
   deny_tools:
     type: list
     default: []
     label: "Global deny patterns"
-    description: "Tool patterns blocked for every actor and cron job regardless of allow rules."
+    description: "Case-sensitive tool patterns blocked for every actor, cron job, and local CLI regardless of allow rules."
   cron_allow:
     type: list
     default: []
     label: "Cron allowed tool patterns"
-    description: "Explicit tool patterns permitted during cron turns (HERMES_CRON_SESSION=1). Empty list denies all guarded tools in cron."
+    description: "Explicit case-sensitive tool patterns permitted during cron turns (HERMES_CRON_SESSION=1). Empty list denies all guarded tools in cron."
   allow_local_cli:
     type: bool
     default: false
     label: "Allow non-gateway local CLI"
-    description: "Permit guarded tools only when running outside a gateway host (session_context_engaged() is False) and not in cron. Never applies to /bg, kanban, or unbound gateway turns."
+    description: "Permit guarded tools only when running outside a gateway host (session_context_engaged() is False) and not in cron/kanban/worker. Never applies to /bg, kanban, or unbound gateway turns."
   rules:
     type: list
     default: []
     label: "Per-actor rules"
-    description: "List of rule mappings: {name?, ids: [\"platform:id\", ...], allow: [\"pattern\", ...], deny?: [\"pattern\", ...]}."
+    description: "List of rule mappings with unique names: {name, ids: [\"platform:id\", ...], allow: [\"pattern\", ...], deny?: [\"pattern\", ...]}."
   audit:
     type: bool
     default: true
     label: "Enable JSONL audit log"
-    description: "Record both allow and block decisions (timestamp, source, platform, actor_id, tool_name, decision, reason). Tool arguments are never recorded."
+    description: "Record both allow and block decisions (timestamp, source, platform, actor_id, tool, decision, reason) in per-process audit.<pid>.jsonl. Tool arguments are never recorded."
   audit_fail_closed:
     type: bool
     default: false
     label: "Block if audit write fails"
-    description: "When true, a failure to write an audit record turns an allow decision into a block."
+    description: "When true (requires audit=true), a failure to write an audit record turns an allow decision into a block."
   audit_max_bytes:
     type: int
     default: 10485760
     label: "Audit log rotation size (bytes)"
-    description: "Maximum size of audit.jsonl before rotation."
+    description: "Maximum size of each audit.<pid>.jsonl before rotation (1024 .. 104857600)."
   audit_backup_count:
     type: int
     default: 5
     label: "Audit log rotated backups"
-    description: "Number of rotated audit log files to retain."
+    description: "Number of rotated audit log files to retain (0 .. 50)."

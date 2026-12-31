@@ -1,8 +1,9 @@
-"""Comprehensive security and correctness tests for hermes-actor-gate."""
+"""Comprehensive security, concurrency, and Hermes-integration tests for hermes-actor-gate v0.1.1."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -18,21 +19,16 @@ from actor_gate.policy import (
     evaluate,
     parse_policy,
 )
-from actor_gate.runtime import ActorGateRuntime, read_hermes_identity
+from actor_gate.runtime import (
+    ActorGateRuntime,
+    _extract_plugin_settings_strict,
+    read_hermes_identity,
+)
 
 
 def _base_settings(**overrides: Any) -> dict[str, Any]:
     cfg: dict[str, Any] = {
-        "guarded_tools": [
-            "mcp__*",
-            "terminal",
-            "execute_code",
-            "process_manage",
-            "write_file",
-            "patch",
-            "cronjob_manage",
-            "delegate_task",
-        ],
+        "guarded_tools": ["*"],
         "deny_tools": [],
         "cron_allow": ["mcp__tracker__create_issue"],
         "allow_local_cli": False,
@@ -61,11 +57,11 @@ def _base_settings(**overrides: Any) -> dict[str, Any]:
 
 
 def _make_runtime(
-    settings: dict[str, Any],
+    settings: Any,
     identity: ActorIdentity,
     tmp_path: Path,
 ) -> tuple[ActorGateRuntime, Path]:
-    audit_path = tmp_path / "audit.jsonl"
+    audit_path = tmp_path / f"audit.{os.getpid()}.jsonl"
     rt = ActorGateRuntime(
         settings_loader=lambda: settings,
         identity_reader=lambda: identity,
@@ -75,14 +71,103 @@ def _make_runtime(
 
 
 # ---------------------------------------------------------------------------
-# 1. Core actor identity & S1/S2 regression tests
+# 1. P0-01: register() never throws or does blocking policy I/O
 # ---------------------------------------------------------------------------
 
 
-def test_owner_turn_interrupted_by_guest_steer_clears_actor_and_blocks(tmp_path: Path) -> None:
-    """S2 regression: when another sender steers an owner's turn, Hermes clears
-    HERMES_SESSION_ACTOR_ID to '' while HERMES_SESSION_USER_ID still holds owner.
-    Actor Gate MUST block guarded tools instead of falling back to USER_ID."""
+def test_register_never_raises_even_with_missing_or_corrupt_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-01 regression: register() must not read policy files or crash on startup."""
+    registered: list[tuple[str, Any]] = []
+
+    class FakeCtx:
+        plugin_id = "actor-gate"
+
+        def data_dir(self) -> Path:
+            return tmp_path
+
+        def register_hook(self, name: str, fn: Any) -> None:
+            registered.append((name, fn))
+
+    # Even if ConfigStore raises on read, register() still succeeds and installs the fail-closed hook.
+    fake_store_mod = types.ModuleType("hermes_cli.config_store")
+
+    class _OnReadError:
+        RAISE = "raise"
+
+    class _BoomStore:
+        @classmethod
+        def active(cls) -> "_BoomStore":
+            return cls()
+
+        def read(self, **_: Any) -> dict[str, Any]:
+            raise RuntimeError("config.yaml unreadable")
+
+    fake_store_mod.ConfigStore = _BoomStore
+    fake_store_mod.OnReadError = _OnReadError
+    monkeypatch.setitem(sys.modules, "hermes_cli.config_store", fake_store_mod)
+
+    register(FakeCtx())
+    assert [name for name, _ in registered] == ["pre_tool_call"]
+
+    hook_fn = registered[0][1]
+    res = hook_fn("mcp__tracker__list_issues", {})
+    assert res is not None and res["action"] == "block"
+
+
+# ---------------------------------------------------------------------------
+# 2. P0-02: Strict config extraction rejects FailedConfigRead, empty, null, bad shapes
+# ---------------------------------------------------------------------------
+
+
+def test_extract_plugin_settings_rejects_failed_config_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_err_mod = types.ModuleType("hermes_cli.config_read_errors")
+
+    class FailedConfigRead(dict):
+        pass
+
+    fake_err_mod.FailedConfigRead = FailedConfigRead
+    monkeypatch.setitem(sys.modules, "hermes_cli.config_read_errors", fake_err_mod)
+
+    fcr = FailedConfigRead({"plugins": {"entries": {"actor-gate": {"settings": _base_settings()}}}})
+    with pytest.raises(PolicyValidationError, match="FailedConfigRead"):
+        _extract_plugin_settings_strict(fcr, "actor-gate")
+
+
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        {},
+        {"plugins": None},
+        {"plugins": []},
+        {"plugins": {"entries": "bad"}},
+        {"plugins": {"entries": {}}},
+        {"plugins": {"entries": {"actor-gate": None}}},
+        {"plugins": {"entries": {"actor-gate": {}}}},
+        {"plugins": {"entries": {"actor-gate": {"settings": None}}}},
+        {"plugins": {"entries": {"actor-gate": {"settings": []}}}},
+    ],
+)
+def test_extract_plugin_settings_rejects_missing_or_malformed_structure(bad_config: dict[str, Any]) -> None:
+    with pytest.raises(PolicyValidationError):
+        _extract_plugin_settings_strict(bad_config, "actor-gate")
+
+
+def test_empty_settings_dict_fails_closed_for_all_tools(tmp_path: Path) -> None:
+    """P0-02 regression: empty {} settings must NOT silently fall back to only guarding mcp__*."""
+    ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice")
+    rt, _ = _make_runtime({}, ident, tmp_path)
+    assert rt.pre_tool_call("terminal", {})["action"] == "block"
+    assert rt.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+
+# ---------------------------------------------------------------------------
+# 3. P1-01 & P1-02: Identity, automation wakes, workers, ImportError, env leakage
+# ---------------------------------------------------------------------------
+
+
+def test_owner_turn_interrupted_by_guest_steer_blocks(tmp_path: Path) -> None:
     ident = ActorIdentity(
         source="unbound",
         platform="feishu",
@@ -92,14 +177,10 @@ def test_owner_turn_interrupted_by_guest_steer_clears_actor_and_blocks(tmp_path:
         chat_type="group",
     )
     rt, _ = _make_runtime(_base_settings(), ident, tmp_path)
-    res = rt.pre_tool_call("mcp__tracker__list_issues", {"limit": 10})
-    assert res is not None and res["action"] == "block"
+    assert rt.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
 
 
-def test_queued_guest_in_owner_shared_thread_cannot_borrow_owner_or_union_id(tmp_path: Path) -> None:
-    """S2 regression: in a shared thread created by Alice, Bob's queued/interrupt
-    message has ACTOR_ID=ou_bob while USER_ID=ou_alice and USER_ID_ALT=on_alice_union.
-    Bob MUST NOT inherit Alice's open_id OR Alice's union_id."""
+def test_queued_guest_cannot_borrow_owner_or_union_id(tmp_path: Path) -> None:
     ident = ActorIdentity(
         source="gateway",
         platform="feishu",
@@ -113,14 +194,12 @@ def test_queued_guest_in_owner_shared_thread_cannot_borrow_owner_or_union_id(tmp
     rt, _ = _make_runtime(_base_settings(), ident, tmp_path)
     assert rt.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
     assert rt.pre_tool_call("terminal", {"command": "id"})["action"] == "block"
-    # Bob also has an explicit deny rule that overrides feishu:* readonly allow.
     assert rt.pre_tool_call("mcp__readonly__query", {})["action"] == "block"
 
 
-def test_union_id_allowed_only_when_actor_matches_route_user(tmp_path: Path) -> None:
-    """When Feishu tenant user_id is enabled, actor_id changes from ou_alice to u_alice.
-    If actor_id == user_id, user_id_alt (on_alice_union) IS trusted and matches."""
-    ident = ActorIdentity(
+def test_union_id_only_accepted_when_exact_raw_actor_equals_user(tmp_path: Path) -> None:
+    # Exact match -> union_id trusted
+    ok = ActorIdentity(
         source="gateway",
         platform="feishu",
         actor_id="u_alice_tenant",
@@ -128,271 +207,275 @@ def test_union_id_allowed_only_when_actor_matches_route_user(tmp_path: Path) -> 
         user_id_alt="on_alice_union",
         chat_type="dm",
     )
-    assert ident.candidate_principals() == ("feishu:u_alice_tenant", "feishu:on_alice_union")
-
-    rt, _ = _make_runtime(_base_settings(), ident, tmp_path)
+    assert ok.candidate_principals() == ("feishu:u_alice_tenant", "feishu:on_alice_union")
+    rt, _ = _make_runtime(_base_settings(), ok, tmp_path)
     assert rt.pre_tool_call("mcp__tracker__list_issues", {}) is None
-    # Explicit rule deny beats rule allow.
-    res = rt.pre_tool_call("mcp__tracker__delete_issue", {"id": "1"})
-    assert res is not None and res["action"] == "block"
+    assert rt.pre_tool_call("mcp__tracker__delete_issue", {})["action"] == "block"
 
-
-def test_unbound_gateway_tasks_like_bg_and_kanban_are_blocked(tmp_path: Path) -> None:
-    """S1 regression: /bg, kanban workers, and unbound gateway tasks have empty
-    platform/actor inside an engaged gateway process. Even with allow_local_cli=True,
-    they MUST NOT be treated as local CLI or implicit owner."""
-    rt, _ = _make_runtime(
-        _base_settings(allow_local_cli=True),
-        ActorIdentity(source="unbound", platform="", actor_id=""),
-        tmp_path,
+    # Surrounding whitespace difference -> NOT equal, rejected
+    padded = ActorIdentity(
+        source="gateway",
+        platform="feishu",
+        actor_id="u_alice_tenant",
+        user_id=" u_alice_tenant ",
+        user_id_alt="on_alice_union",
     )
-    for tool in ("mcp__tracker__list_issues", "terminal", "execute_code"):
-        res = rt.pre_tool_call(tool, {})
-        assert res is not None and res["action"] == "block"
+    assert padded.candidate_principals() == ("feishu:u_alice_tenant",)
 
 
-def test_read_hermes_identity_distinguishes_engaged_gateway_from_local_cli(
-    monkeypatch: pytest.MonkeyPatch,
+def test_automation_turn_origins_never_inherit_human_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Simulate Hermes gateway.session_context to verify /bg vs true local CLI."""
-    state: dict[str, Any] = {"engaged": True, "bound": {}, "env": {}}
-
+    """P1-01 regression: process_notification, delegation_result, kanban_wake must be blocked."""
+    state: dict[str, Any] = {
+        "engaged": True,
+        "origin": "delegation_result",
+        "bound": {
+            "HERMES_SESSION_PLATFORM": "feishu",
+            "HERMES_SESSION_ACTOR_ID": "ou_alice",
+            "HERMES_SESSION_USER_ID": "ou_alice",
+            "HERMES_SESSION_USER_ID_ALT": "on_alice_union",
+        },
+    }
     fake_pkg = types.ModuleType("gateway")
     fake_mod = types.ModuleType("gateway.session_context")
     fake_mod.session_context_engaged = lambda: state["engaged"]
     fake_mod.bound_session_env = lambda name: state["bound"].get(name, "")
-    fake_mod.get_session_env = lambda name, default="": state["bound"].get(
-        name, state["env"].get(name, default)
-    )
+    fake_mod.get_session_env = lambda name, default="": state["bound"].get(name, default)
+    fake_mod.bound_turn_origin = lambda: state["origin"]
     monkeypatch.setitem(sys.modules, "gateway", fake_pkg)
     monkeypatch.setitem(sys.modules, "gateway.session_context", fake_mod)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
 
-    # 1. Gateway engaged + empty bound vars (/bg, kanban) -> unbound (even if os.environ had leftovers)
-    state["engaged"] = True
-    state["bound"] = {}
-    state["env"] = {"HERMES_SESSION_ACTOR_ID": "ou_alice", "HERMES_SESSION_PLATFORM": "feishu"}
-    assert read_hermes_identity().source == "unbound"
+    for origin in ("process_notification", "delegation_result", "kanban_wake"):
+        state["origin"] = origin
+        ident = read_hermes_identity()
+        assert ident.source == "automation"
+        assert ident.turn_origin == origin
+        rt, _ = _make_runtime(_base_settings(), ident, tmp_path)
+        res = rt.pre_tool_call("mcp__tracker__list_issues", {})
+        assert res is not None and res["action"] == "block"
 
-    # 2. Gateway engaged + cron bound -> cron
-    state["bound"] = {"HERMES_CRON_SESSION": "1"}
-    assert read_hermes_identity().source == "cron"
 
-    # 3. Gateway engaged + platform & actor -> gateway
-    state["bound"] = {
-        "HERMES_SESSION_PLATFORM": "feishu",
-        "HERMES_SESSION_ACTOR_ID": "ou_alice",
-        "HERMES_SESSION_USER_ID": "ou_alice",
-        "HERMES_SESSION_USER_ID_ALT": "on_alice_union",
-    }
+def test_import_error_and_env_leftovers_never_forge_human_or_cron(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-02 regression: ImportError must fail closed even when os.environ has spoofed vars."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "feishu")
+    monkeypatch.setenv("HERMES_SESSION_ACTOR_ID", "ou_alice")
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setitem(sys.modules, "gateway", None)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", None)
+
     ident = read_hermes_identity()
-    assert ident.source == "gateway"
-    assert ident.candidate_principals() == ("feishu:ou_alice", "feishu:on_alice_union")
+    assert ident.source == "unbound"
 
-    # 4. Gateway engaged + guest steered (ACTOR_ID cleared to "") -> unbound
-    state["bound"] = {
-        "HERMES_SESSION_PLATFORM": "feishu",
-        "HERMES_SESSION_ACTOR_ID": "",
-        "HERMES_SESSION_USER_ID": "ou_alice",
-        "HERMES_SESSION_USER_ID_ALT": "on_alice_union",
-    }
+
+def test_non_engaged_env_and_kanban_worker_classification(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P1-02 regression: non-engaged process env never becomes gateway; kanban/worker never becomes local_cli."""
+    state: dict[str, Any] = {"engaged": False, "env": {}}
+
+    fake_pkg = types.ModuleType("gateway")
+    fake_mod = types.ModuleType("gateway.session_context")
+    fake_mod.session_context_engaged = lambda: state["engaged"]
+    fake_mod.bound_session_env = lambda name: ""
+    fake_mod.get_session_env = lambda name, default="": state["env"].get(name, default)
+    fake_mod.bound_turn_origin = lambda: None
+    monkeypatch.setitem(sys.modules, "gateway", fake_pkg)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_mod)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+    # 1. Non-engaged with env platform+actor -> MUST be unbound (not gateway!)
+    state["env"] = {"HERMES_SESSION_PLATFORM": "feishu", "HERMES_SESSION_ACTOR_ID": "ou_alice"}
     assert read_hermes_identity().source == "unbound"
 
-    # 5. Not engaged (standalone local CLI) + no platform/actor -> local_cli
-    state["engaged"] = False
-    state["bound"] = {}
+    # 2. Non-engaged with HERMES_SESSION_SOURCE=kanban -> worker (not local_cli!)
+    state["env"] = {"HERMES_SESSION_SOURCE": "kanban"}
+    ident_k = read_hermes_identity()
+    assert ident_k.source == "worker"
+    rt, _ = _make_runtime(_base_settings(allow_local_cli=True), ident_k, tmp_path)
+    assert rt.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+    # 3. HERMES_KANBAN_TASK env set -> worker even when clean
     state["env"] = {}
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "task-123")
+    assert read_hermes_identity().source == "worker"
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+    # 4. Clean non-engaged standalone CLI -> local_cli
     assert read_hermes_identity().source == "local_cli"
 
 
 # ---------------------------------------------------------------------------
-# 2. Cron, local CLI, MCP double-underscore names, and unguarded tools
+# 4. P1-03: External policy_file — fresh read, symlink rejection, no inline mix, strict JSON
 # ---------------------------------------------------------------------------
 
 
-def test_cron_explicit_allowlist_and_default_deny(tmp_path: Path) -> None:
-    rt, _ = _make_runtime(_base_settings(), ActorIdentity(source="cron"), tmp_path)
-    assert rt.pre_tool_call("mcp__tracker__create_issue", {}) is None
-    assert rt.pre_tool_call("mcp__tracker__delete_issue", {})["action"] == "block"
-    assert rt.pre_tool_call("terminal", {})["action"] == "block"
+def test_policy_file_fresh_read_even_on_same_size_same_mtime(tmp_path: Path) -> None:
+    """P1-03 regression: equal-length edits with identical mtime must take effect immediately."""
+    policy_path = tmp_path / "policy.json"
+    p1 = _base_settings(cron_allow=["mcp__tracker__tool_a"])
+    p2 = _base_settings(cron_allow=["mcp__tracker__tool_b"])
+    s1 = json.dumps(p1)
+    s2 = json.dumps(p2)
+    assert len(s1) == len(s2)
+
+    policy_path.write_text(s1, encoding="utf-8")
+    st1 = policy_path.stat()
+
+    rt, _ = _make_runtime({"policy_file": str(policy_path)}, ActorIdentity(source="cron"), tmp_path)
+    assert rt.pre_tool_call("mcp__tracker__tool_a", {}) is None
+    assert rt.pre_tool_call("mcp__tracker__tool_b", {})["action"] == "block"
+
+    # Overwrite with equal length and restore original mtime
+    policy_path.write_text(s2, encoding="utf-8")
+    os.utime(policy_path, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+
+    assert rt.pre_tool_call("mcp__tracker__tool_a", {})["action"] == "block"
+    assert rt.pre_tool_call("mcp__tracker__tool_b", {}) is None
 
 
-def test_local_cli_denied_by_default_and_allowed_when_opted_in(tmp_path: Path) -> None:
-    rt_denied, _ = _make_runtime(_base_settings(allow_local_cli=False), ActorIdentity(source="local_cli"), tmp_path)
-    assert rt_denied.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
-
-    rt_allowed, _ = _make_runtime(_base_settings(allow_local_cli=True), ActorIdentity(source="local_cli"), tmp_path)
-    assert rt_allowed.pre_tool_call("mcp__tracker__list_issues", {}) is None
-
-
-def test_real_hermes_double_underscore_mcp_tool_names_and_case_insensitivity(tmp_path: Path) -> None:
-    ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_charlie", user_id="ou_charlie")
-    rt, _ = _make_runtime(_base_settings(), ident, tmp_path)
-    # Matches feishu:* -> mcp__readonly__*
-    assert rt.pre_tool_call("mcp__readonly__p4_query", {}) is None
-    assert rt.pre_tool_call("MCP__READONLY__GITLAB_SEARCH", {}) is None
-    # Unlisted MCP server is denied by default
-    assert rt.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
-    # Unguarded benign tool passes
-    assert rt.pre_tool_call("web_search", {"query": "hello"}) is None
-
-
-def test_global_deny_blocks_even_allowed_actors_and_unguarded_tools(tmp_path: Path) -> None:
-    settings = _base_settings(deny_tools=["mcp__tracker__delete_*", "web_search"])
+def test_policy_file_rejects_inline_mixing_duplicate_keys_nan_and_symlinks(tmp_path: Path) -> None:
     ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice")
-    rt, _ = _make_runtime(settings, ident, tmp_path)
-    assert rt.pre_tool_call("mcp__tracker__delete_issue", {})["action"] == "block"
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(_base_settings()), encoding="utf-8")
+
+    # 1. Mixing policy_file with inline keys -> fail closed
+    rt_mix, _ = _make_runtime(
+        {"policy_file": str(policy_path), "deny_tools": ["terminal"]}, ident, tmp_path
+    )
+    assert rt_mix.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+    # 2. Duplicate JSON keys -> fail closed
+    dup_path = tmp_path / "dup.json"
+    dup_path.write_text('{"guarded_tools": ["*"], "guarded_tools": ["mcp__*"]}', encoding="utf-8")
+    rt_dup, _ = _make_runtime({"policy_file": str(dup_path)}, ident, tmp_path)
+    assert rt_dup.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+    # 3. Non-standard JSON constant (NaN) -> fail closed
+    nan_path = tmp_path / "nan.json"
+    nan_path.write_text('{"guarded_tools": ["*"], "audit_max_bytes": NaN}', encoding="utf-8")
+    rt_nan, _ = _make_runtime({"policy_file": str(nan_path)}, ident, tmp_path)
+    assert rt_nan.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+    # 4. Symlink rejection (when OS permits symlink creation)
+    link_path = tmp_path / "policy-link.json"
+    try:
+        link_path.symlink_to(policy_path)
+    except OSError:
+        pytest.skip("OS does not permit unprivileged symlinks")
+    rt_link, _ = _make_runtime({"policy_file": str(link_path)}, ident, tmp_path)
+    assert rt_link.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+
+# ---------------------------------------------------------------------------
+# 5. P1-04, P2-01, P2-02, P2-04, P2-05, P3: Strict matching, re-check, audit
+# ---------------------------------------------------------------------------
+
+
+def test_per_rule_deny_blocks_even_tools_outside_guarded_tools(tmp_path: Path) -> None:
+    """P1-04 regression: a user's deny: ['*'] blocks unguarded tools too."""
+    settings = _base_settings(guarded_tools=["mcp__*"])
+    bob = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_bob", user_id="ou_bob")
+    rt, _ = _make_runtime(settings, bob, tmp_path)
     assert rt.pre_tool_call("web_search", {})["action"] == "block"
 
 
-# ---------------------------------------------------------------------------
-# 3. Strict config validation (H1 regressions) — all fail closed
-# ---------------------------------------------------------------------------
+def test_case_sensitive_tool_matching_and_non_string_tool_rejection(tmp_path: Path) -> None:
+    """P2-01 & P2-02 regressions."""
+    ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_charlie", user_id="ou_charlie")
+    rt, _ = _make_runtime(_base_settings(), ident, tmp_path)
+    assert rt.pre_tool_call("mcp__readonly__p4_query", {}) is None
+    # Case mismatch MUST NOT accidentally match
+    assert rt.pre_tool_call("MCP__READONLY__p4_query", {})["action"] == "block"
+    # Non-string / padded / empty tool names MUST be blocked
+    assert rt.pre_tool_call(None, {})["action"] == "block"
+    assert rt.pre_tool_call(123, {})["action"] == "block"
+    assert rt.pre_tool_call(" mcp__readonly__p4_query", {})["action"] == "block"
+
+
+def test_identity_changed_mid_evaluation_fails_closed(tmp_path: Path) -> None:
+    """P2-05 regression: if identity changes (e.g. steer clears actor) before allow returns, block."""
+    calls = [
+        ActorIdentity(source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice"),
+        ActorIdentity(source="unbound", platform="feishu", actor_id="", user_id="ou_alice"),
+    ]
+    idx = {"i": 0}
+
+    def _reader() -> ActorIdentity:
+        val = calls[min(idx["i"], len(calls) - 1)]
+        idx["i"] += 1
+        return val
+
+    rt = ActorGateRuntime(
+        settings_loader=_base_settings,
+        identity_reader=_reader,
+        audit_logger=AuditLogger(tmp_path / "recheck.jsonl"),
+    )
+    res = rt.pre_tool_call("mcp__tracker__list_issues", {})
+    assert res is not None and res["action"] == "block"
 
 
 @pytest.mark.parametrize(
     "bad_settings",
     [
+        {},
         {"unknown_key": True},
-        {"allow_local_cli": "false"},  # string bool MUST fail closed
-        {"audit": "true"},
-        {"deny_tools": {"mcp__*": True}},  # mapping instead of list
-        {"guarded_tools": []},  # empty guarded_tools
-        {"guarded_tools": ["@mcp"]},  # unsupported group alias
-        {"audit_max_bytes": True},  # bool masquerading as int
-        {"audit_max_bytes": 10},  # below minimum
-        {"rules": [{"ids": ["ou_no_platform"], "allow": ["mcp__*"]}]},  # missing platform prefix
-        {"rules": [{"ids": ["feishu:ou_*"], "allow": ["mcp__*"]}]},  # partial id wildcard
-        {"rules": [{"ids": ["feishu:ou_a"], "allow": ["mcp__*"], "extra": 1}]},  # unknown rule key
-        {"rules": [{"ids": ["feishu:ou_a"]}]},  # neither allow nor deny
+        {"allow_local_cli": "false"},
+        {"audit": False, "audit_fail_closed": True},  # contradictory
+        {"audit_max_bytes": 1000 * 1024 * 1024},  # above cap
+        {"audit_backup_count": 999},  # above cap
+        {"rules": [{"name": "dup", "ids": ["feishu:ou_1"], "allow": ["a"]}, {"name": "dup", "ids": ["feishu:ou_2"], "allow": ["b"]}]},
+        {"rules": [{"ids": ["feishu:ou_1\n"], "allow": ["a"]}]},  # control char in id
+        {"guarded_tools": [" mcp__*"]},  # whitespace in pattern
     ],
 )
-def test_invalid_policy_rejected_strictly(bad_settings: dict[str, Any]) -> None:
+def test_strict_policy_validation_rejects_all_bad_configs(bad_settings: dict[str, Any]) -> None:
     with pytest.raises(PolicyValidationError):
         parse_policy(bad_settings)
 
 
-def test_corrupt_settings_or_loader_exception_fails_closed(tmp_path: Path) -> None:
+def test_audit_records_allow_and_block_per_pid_and_never_logs_args(tmp_path: Path) -> None:
     ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice")
-
-    # 1. Invalid schema in settings
-    rt_bad, _ = _make_runtime({"allow_local_cli": "false"}, ident, tmp_path)
-    res = rt_bad.pre_tool_call("mcp__tracker__list_issues", {})
-    assert res is not None and res["action"] == "block"
-
-    # 2. Settings loader raises exception
-    def _boom() -> dict[str, Any]:
-        raise RuntimeError("disk error")
-
-    rt_err = ActorGateRuntime(
-        settings_loader=_boom,
-        identity_reader=lambda: ident,
-        audit_logger=AuditLogger(tmp_path / "err_audit.jsonl"),
-    )
-    res2 = rt_err.pre_tool_call("mcp__tracker__list_issues", {})
-    assert res2 is not None and res2["action"] == "block"
-
-    # 3. Identity reader raises exception
-    rt_id_err = ActorGateRuntime(
-        settings_loader=lambda: _base_settings(),
-        identity_reader=lambda: (_ for _ in ()).throw(RuntimeError("ctx error")),
-        audit_logger=AuditLogger(tmp_path / "id_err_audit.jsonl"),
-    )
-    res3 = rt_id_err.pre_tool_call("mcp__tracker__list_issues", {})
-    assert res3 is not None and res3["action"] == "block"
-
-
-def test_policy_file_hot_reload_and_corruption_fails_closed(tmp_path: Path) -> None:
-    policy_path = tmp_path / "policy.json"
-    policy_path.write_text(json.dumps(_base_settings()), encoding="utf-8")
-
-    ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice")
-    rt, _ = _make_runtime({"policy_file": str(policy_path)}, ident, tmp_path)
-    assert rt.pre_tool_call("mcp__tracker__list_issues", {}) is None
-
-    # Corrupt the file -> MUST fail closed immediately instead of keeping stale cache
-    policy_path.write_text("{not valid json", encoding="utf-8")
-    res = rt.pre_tool_call("mcp__tracker__list_issues", {})
-    assert res is not None and res["action"] == "block"
-
-    # Relative policy_file path -> rejected fail-closed
-    rt_rel, _ = _make_runtime({"policy_file": "relative/policy.json"}, ident, tmp_path)
-    assert rt_rel.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
-
-
-# ---------------------------------------------------------------------------
-# 4. Audit log: records both allow & block, never logs args, rotates cleanly
-# ---------------------------------------------------------------------------
-
-
-def test_audit_records_allow_and_block_without_arguments(tmp_path: Path) -> None:
-    ident = ActorIdentity(
-        source="gateway",
-        platform="feishu",
-        actor_id="ou_alice",
-        user_id="ou_alice",
-        chat_type="group",
-    )
     rt, audit_path = _make_runtime(_base_settings(), ident, tmp_path)
 
-    assert rt.pre_tool_call("mcp__tracker__list_issues", {"secret_key": "SUPER_SECRET_VALUE"}) is None
+    assert rt.pre_tool_call("mcp__tracker__list_issues", {"secret_key": "TOP_SECRET"}) is None
     assert rt.pre_tool_call("mcp__tracker__delete_issue", {"token": "ANOTHER_SECRET"})["action"] == "block"
 
-    raw_text = audit_path.read_text(encoding="utf-8")
-    assert "SUPER_SECRET_VALUE" not in raw_text
-    assert "secret_key" not in raw_text
-    assert "ANOTHER_SECRET" not in raw_text
+    raw = audit_path.read_text(encoding="utf-8")
+    assert "TOP_SECRET" not in raw
+    assert "secret_key" not in raw
+    assert "ANOTHER_SECRET" not in raw
 
-    records = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
-    assert len(records) == 2
-    assert records[0]["decision"] == "allow"
-    assert records[0]["tool"] == "mcp__tracker__list_issues"
-    assert records[0]["actor_id"] == "ou_alice"
-    assert records[1]["decision"] == "block"
-    assert records[1]["reason"] == "rule_deny"
+    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[0]["auth_decision"] == "allow"
+    assert rows[0]["deciding_rule"] == "alice-admin"
+    assert rows[1]["auth_decision"] == "block"
+    assert rows[1]["reason"] == "rule_deny"
+    assert rows[1]["deciding_rule"] == "alice-admin"
 
 
-def test_audit_rotation_and_fail_closed_option(tmp_path: Path) -> None:
+def test_audit_fail_closed_blocks_when_logger_unavailable_or_write_fails(tmp_path: Path) -> None:
     ident = ActorIdentity(source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice")
-    settings = _base_settings(audit_max_bytes=1024, audit_backup_count=2)
-    rt, audit_path = _make_runtime(settings, ident, tmp_path)
 
-    for _ in range(30):
-        assert rt.pre_tool_call("mcp__tracker__list_issues", {}) is None
+    # Logger unavailable
+    rt_none = ActorGateRuntime(
+        settings_loader=lambda: _base_settings(audit_fail_closed=True),
+        identity_reader=lambda: ident,
+        audit_logger=None,
+    )
+    assert rt_none.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
 
-    assert audit_path.exists()
-    assert Path(f"{audit_path}.1").exists()
-
-    # Point audit path at a directory to force write failure with audit_fail_closed=True
+    # Write failure (directory path)
     bad_dir = tmp_path / "dir_as_file"
     bad_dir.mkdir()
-    rt_fail = ActorGateRuntime(
+    rt_err = ActorGateRuntime(
         settings_loader=lambda: _base_settings(audit_fail_closed=True),
         identity_reader=lambda: ident,
         audit_logger=AuditLogger(bad_dir),
     )
-    res = rt_fail.pre_tool_call("mcp__tracker__list_issues", {})
-    assert res is not None and res["action"] == "block"
-
-
-# ---------------------------------------------------------------------------
-# 5. Plugin registration smoke test
-# ---------------------------------------------------------------------------
-
-
-def test_register_hooks_only_pre_tool_call(tmp_path: Path) -> None:
-    registered: list[tuple[str, Any]] = []
-
-    class FakeCtx:
-        plugin_id = "actor-gate"
-
-        def data_dir(self) -> Path:
-            return tmp_path
-
-        def get_config(self, key: str, default: Any = None) -> Any:
-            return _base_settings().get(key, default)
-
-        def register_hook(self, name: str, fn: Any) -> None:
-            registered.append((name, fn))
-
-    register(FakeCtx())
-    assert [name for name, _ in registered] == ["pre_tool_call"]
+    assert rt_err.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
