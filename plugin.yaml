@@ -1,13 +1,13 @@
 name: actor-gate
-version: "0.1.1"
+version: "0.2.0"
 manifest_version: 2
 api_version: 1
-description: "Fail-closed per-actor tool and MCP access control for Hermes Agent. Enforces static allow/deny rules in pre_tool_call using HERMES_SESSION_ACTOR_ID (never falling back to USER_ID, never trusting process env for human identity, and blocking unbound/automation turns), with strict config validation and per-process JSONL audit logging."
+description: "Fail-closed per-actor and per-chat ceiling tool & MCP access control for Hermes Agent. Enforces static allow/deny rules in pre_tool_call using HERMES_SESSION_ACTOR_ID intersected with optional per-chat ceilings (HERMES_SESSION_CHAT_ID), so no user's privileges can exceed a chat's boundary."
 author: "Shawn-cf-o"
 license: MIT
 homepage: https://github.com/Shawn-cf-o/hermes-actor-gate
 requires_hermes: ">=1.0.0"
-tags: [security, gateway, mcp, access-control, permissions, feishu, telegram, slack, discord]
+tags: [security, gateway, mcp, access-control, permissions, chat-ceiling, feishu, telegram, slack, discord]
 provides_tools: []
 provides_hooks:
   - pre_tool_call
@@ -29,7 +29,7 @@ config_schema:
     type: list
     default: []
     label: "Global deny patterns"
-    description: "Case-sensitive tool patterns blocked for every actor, cron job, and local CLI regardless of allow rules."
+    description: "Case-sensitive tool patterns blocked for every actor, chat, cron job, and local CLI regardless of allow rules."
   cron_allow:
     type: list
     default: []
@@ -45,11 +45,16 @@ config_schema:
     default: []
     label: "Per-actor rules"
     description: "List of rule mappings with unique names: {name, ids: [\"platform:id\", ...], allow: [\"pattern\", ...], deny?: [\"pattern\", ...]}."
+  chat_ceilings:
+    type: list
+    default: []
+    label: "Per-chat permission ceilings"
+    description: "Optional upper bounds per chat: {name, chats: [\"platform:chat_id\" | \"platform:group:*\" | \"platform:*\"], allow: [...], deny?: [...]}. Effective permission is actor_rules INTERSECT chat_ceiling; no actor can exceed a chat's ceiling."
   audit:
     type: bool
     default: true
     label: "Enable JSONL audit log"
-    description: "Record both allow and block decisions (timestamp, source, platform, actor_id, tool, decision, reason) in per-process audit.<pid>.jsonl. Tool arguments are never recorded."
+    description: "Record both allow and block decisions (timestamp, source, platform, chat_id, actor_id, tool, decision, reason) in per-process audit.<pid>.jsonl. Tool arguments are never recorded."
   audit_fail_closed:
     type: bool
     default: false

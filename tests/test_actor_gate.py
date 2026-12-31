@@ -479,3 +479,128 @@ def test_audit_fail_closed_blocks_when_logger_unavailable_or_write_fails(tmp_pat
         audit_logger=AuditLogger(bad_dir),
     )
     assert rt_err.pre_tool_call("mcp__tracker__list_issues", {})["action"] == "block"
+
+
+# ---------------------------------------------------------------------------
+# 6. v0.2.0 Per-Chat Ceilings (effective permission = actor INTERSECT chat)
+# ---------------------------------------------------------------------------
+
+
+def test_chat_ceiling_caps_admin_without_widening_guest(tmp_path: Path) -> None:
+    """In a restricted dev group, even an admin is capped by the chat's ceiling,
+    while a guest still cannot exceed their own actor rules."""
+    settings = _base_settings(
+        chat_ceilings=[
+            {
+                "name": "dev-tech-group",
+                "chats": ["feishu:oc_dev_group"],
+                "allow": ["mcp__tracker__get_issue", "mcp__readonly__*"],
+            },
+            {
+                "name": "broadcast-only-group",
+                "chats": ["feishu:oc_broadcast"],
+                "allow": [],
+            },
+            {
+                "name": "ops-home-group",
+                "chats": ["feishu:oc_ops_home"],
+                "allow": ["*"],
+            },
+            {
+                "name": "unknown-groups-default-zero",
+                "chats": ["feishu:group:*"],
+                "allow": [],
+            },
+        ]
+    )
+
+    # 1. Admin in dev-tech-group -> get_issue allowed, create_issue & terminal BLOCKED by ceiling
+    alice_in_dev = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_dev_group", chat_type="group",
+    )
+    rt1, audit1 = _make_runtime(settings, alice_in_dev, tmp_path)
+    assert rt1.pre_tool_call("mcp__tracker__get_issue", {}) is None
+    res = rt1.pre_tool_call("mcp__tracker__create_issue", {})
+    assert res is not None and res["action"] == "block" and "dev-tech-group" in res["message"]
+    assert rt1.pre_tool_call("terminal", {})["action"] == "block"
+    rows = [json.loads(l) for l in audit1.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert rows[0]["chat_id"] == "oc_dev_group"
+    assert rows[1]["reason"] == "chat_ceiling_denied"
+
+    # 2. Guest in dev-tech-group -> chat allows get_issue, BUT guest actor rule does NOT allow tracker -> BLOCKED!
+    charlie_in_dev = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_charlie", user_id="ou_charlie",
+        chat_id="oc_dev_group", chat_type="group",
+    )
+    rt2, _ = _make_runtime(settings, charlie_in_dev, tmp_path)
+    assert rt2.pre_tool_call("mcp__readonly__p4_query", {}) is None
+    assert rt2.pre_tool_call("mcp__tracker__get_issue", {})["action"] == "block"
+
+    # 3. Admin in broadcast-only group (allow: []) -> ZERO guarded tools allowed
+    alice_in_bc = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_broadcast", chat_type="group",
+    )
+    rt3, _ = _make_runtime(settings, alice_in_bc, tmp_path)
+    assert rt3.pre_tool_call("mcp__tracker__get_issue", {})["action"] == "block"
+
+    # 4. Admin in ops-home-group -> exact ceiling allow: ["*"] overrides feishu:group:* default zero!
+    alice_in_home = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_ops_home", chat_type="group",
+    )
+    rt4, _ = _make_runtime(settings, alice_in_home, tmp_path)
+    assert rt4.pre_tool_call("mcp__tracker__create_issue", {}) is None
+    assert rt4.pre_tool_call("terminal", {}) is None
+    # Actor's own deny still holds!
+    assert rt4.pre_tool_call("mcp__tracker__delete_issue", {})["action"] == "block"
+
+    # 5. Admin accidentally pulled into an unknown group -> hits feishu:group:* (allow: []) -> BLOCKED!
+    alice_in_unknown = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_stranger_group", chat_type="group",
+    )
+    rt5, _ = _make_runtime(settings, alice_in_unknown, tmp_path)
+    assert rt5.pre_tool_call("mcp__tracker__get_issue", {})["action"] == "block"
+
+    # 6. Admin in DM -> does NOT match feishu:group:* -> full admin permissions
+    alice_in_dm = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="oc_dm_alice", chat_type="dm",
+    )
+    rt6, _ = _make_runtime(settings, alice_in_dm, tmp_path)
+    assert rt6.pre_tool_call("mcp__tracker__create_issue", {}) is None
+
+
+def test_chat_ceiling_missing_chat_id_fails_closed(tmp_path: Path) -> None:
+    settings = _base_settings(
+        chat_ceilings=[{"name": "cap", "chats": ["feishu:group:*"], "allow": ["*"]}]
+    )
+    ident = ActorIdentity(
+        source="gateway", platform="feishu", actor_id="ou_alice", user_id="ou_alice",
+        chat_id="", chat_type="group",
+    )
+    rt, _ = _make_runtime(settings, ident, tmp_path)
+    res = rt.pre_tool_call("mcp__tracker__list_issues", {})
+    assert res is not None and res["action"] == "block"
+
+
+@pytest.mark.parametrize(
+    "bad_ceilings",
+    [
+        "not-a-list",
+        [{"name": "bad", "chats": []}],
+        [{"name": "bad", "chats": ["oc_missing_platform"], "allow": ["*"]}],
+        [{"name": "bad", "chats": ["feishu:oc_*"], "allow": ["*"]}],
+        [{"name": "bad", "chats": ["feishu:oc_1"], "allow": ["*"], "extra": 1}],
+        [
+            {"name": "dup", "chats": ["feishu:oc_1"], "allow": ["*"]},
+            {"name": "dup", "chats": ["feishu:oc_2"], "allow": ["*"]},
+        ],
+    ],
+)
+def test_chat_ceilings_strict_validation(bad_ceilings: Any) -> None:
+    with pytest.raises(PolicyValidationError):
+        parse_policy(_base_settings(chat_ceilings=bad_ceilings))
+

@@ -1,4 +1,4 @@
-"""Pure, strict policy parsing and evaluation for Actor Gate (v0.1.1).
+"""Pure, strict policy parsing and evaluation for Actor Gate (v0.2.0).
 
 Design invariants:
 - Fail closed on any schema, type, duplicate-key, or unknown-field error.
@@ -8,8 +8,13 @@ Design invariants:
 - Only consult ``user_id_alt`` (e.g. Feishu ``union_id``) when ``actor_id`` is
   non-empty and equals the exact raw route ``user_id``, preventing cross-user
   privilege bleed in shared threads or queued/interrupted turns.
-- Global ``deny_tools`` and per-rule ``deny`` always override ``allow``, even
-  for tools outside ``guarded_tools``.
+- Effective gateway permission is ``actor_rules INTERSECT chat_ceiling``:
+  a chat ceiling can ONLY restrict, never widen, an actor's permissions.
+  Exact ``platform:chat_id`` ceilings take precedence over wildcard
+  ``platform:group:*`` / ``platform:*`` ceilings so operators can lock down
+  unknown groups by default while granting known groups their exact bounds.
+- Global ``deny_tools``, per-actor ``deny``, and chat ceiling ``deny`` always
+  override ``allow``, even for tools outside ``guarded_tools``.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ _INLINE_POLICY_KEYS = frozenset(
         "cron_allow",
         "allow_local_cli",
         "rules",
+        "chat_ceilings",
         "audit",
         "audit_fail_closed",
         "audit_max_bytes",
@@ -41,8 +47,10 @@ _INLINE_POLICY_KEYS = frozenset(
 )
 _KNOWN_POLICY_KEYS = frozenset({"policy_file"}) | _INLINE_POLICY_KEYS
 _KNOWN_RULE_KEYS = frozenset({"name", "ids", "allow", "deny"})
+_KNOWN_CEILING_KEYS = frozenset({"name", "chats", "allow", "deny"})
 _PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f]")
+_DM_CHAT_TYPES = frozenset({"dm", "p2p", "private", "direct"})
 
 
 class PolicyValidationError(ValueError):
@@ -71,17 +79,12 @@ class ActorIdentity:
     actor_id: str = ""
     user_id: str = ""
     user_id_alt: str = ""
+    chat_id: str = ""
     chat_type: str = ""
     turn_origin: str = ""
 
     def candidate_principals(self) -> tuple[str, ...]:
-        """Return ``platform:id`` principals trusted for this turn's actor.
-
-        ``user_id_alt`` belongs to the session route user rather than the turn
-        actor. It is included ONLY when ``actor_id`` is valid and equals the
-        exact raw ``user_id``; otherwise a second speaker in a shared thread
-        could inherit the original speaker's ``union_id``.
-        """
+        """Return ``platform:id`` principals trusted for this turn's actor."""
         if self.source != "gateway":
             return ()
         platform = self.platform.lower()
@@ -95,6 +98,11 @@ class ActorIdentity:
         ):
             principals.append(f"{platform}:{self.user_id_alt}")
         return tuple(principals)
+
+    def is_group_chat(self) -> bool:
+        """True when this gateway turn is in a group/shared chat rather than a DM."""
+        ct = self.chat_type.strip().lower()
+        return bool(ct) and ct not in _DM_CHAT_TYPES
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,27 @@ class ActorRule:
 
 
 @dataclass(frozen=True)
+class ChatCeiling:
+    """One static per-chat upper bound on allowed tools."""
+
+    name: str
+    exact_chats: frozenset[str]         # "feishu:oc_xxx"
+    group_wildcard_platforms: frozenset[str]  # "feishu" from "feishu:group:*"
+    all_wildcard_platforms: frozenset[str]    # "feishu" from "feishu:*"
+    allow: tuple[str, ...]              # empty tuple () = 0 guarded tools allowed in this chat
+    deny: tuple[str, ...]
+
+    def matches_exact(self, platform: str, chat_id: str) -> bool:
+        return f"{platform}:{chat_id}" in self.exact_chats
+
+    def matches_group_wildcard(self, platform: str, is_group: bool) -> bool:
+        return is_group and platform in self.group_wildcard_platforms
+
+    def matches_all_wildcard(self, platform: str) -> bool:
+        return platform in self.all_wildcard_platforms
+
+
+@dataclass(frozen=True)
 class PolicyConfig:
     """Validated immutable policy configuration."""
 
@@ -126,6 +155,7 @@ class PolicyConfig:
     cron_allow: tuple[str, ...]
     allow_local_cli: bool
     rules: tuple[ActorRule, ...]
+    chat_ceilings: tuple[ChatCeiling, ...]
     audit: bool
     audit_fail_closed: bool
     audit_max_bytes: int
@@ -141,6 +171,7 @@ class Decision:
     guarded: bool
     deciding_rule: str = ""
     matched_rules: tuple[str, ...] = ()
+    matched_ceilings: tuple[str, ...] = ()
     block_message: str = ""
 
 
@@ -202,6 +233,31 @@ def _parse_principal_entry(raw: Any, field: str) -> tuple[str | None, str | None
     return f"{platform}:{ident}", None
 
 
+def _parse_chat_target(raw: Any, field: str) -> tuple[str, str]:
+    """Return ``(kind, value)`` where kind is 'exact' | 'group_wildcard' | 'all_wildcard'."""
+    if not isinstance(raw, str):
+        raise PolicyValidationError(f"'{field}' must be a string, got {type(raw).__name__}")
+    if not raw or raw != raw.strip() or ":" not in raw:
+        raise PolicyValidationError(
+            f"'{field}' must use 'platform:chat_id', 'platform:group:*', or 'platform:*', got {raw!r}"
+        )
+    platform_raw, _, rest = raw.partition(":")
+    platform = platform_raw.lower()
+    if not _is_valid_platform(platform):
+        raise PolicyValidationError(f"'{field}' has invalid platform {platform_raw!r}")
+    if rest == "*":
+        return "all_wildcard", platform
+    if rest == "group:*":
+        return "group_wildcard", platform
+    if not _is_valid_runtime_id(rest):
+        raise PolicyValidationError(f"'{field}' has invalid chat_id {rest!r}")
+    if "*" in rest or "?" in rest or "[" in rest:
+        raise PolicyValidationError(
+            f"'{field}' only allows exact chat_id, 'platform:group:*', or 'platform:*', got {rest!r}"
+        )
+    return "exact", f"{platform}:{rest}"
+
+
 def _parse_rule(raw: Any, index: int, seen_names: set[str]) -> ActorRule:
     prefix = f"rules[{index}]"
     if not isinstance(raw, Mapping):
@@ -247,13 +303,56 @@ def _parse_rule(raw: Any, index: int, seen_names: set[str]) -> ActorRule:
     )
 
 
-def parse_policy(raw: Any, *, allow_policy_file_pointer: bool = False) -> PolicyConfig:
-    """Strictly parse and validate a policy mapping.
+def _parse_chat_ceiling(raw: Any, index: int, seen_names: set[str]) -> ChatCeiling:
+    prefix = f"chat_ceilings[{index}]"
+    if not isinstance(raw, Mapping):
+        raise PolicyValidationError(f"'{prefix}' must be a mapping, got {type(raw).__name__}")
+    unknown = sorted(set(raw.keys()) - _KNOWN_CEILING_KEYS)
+    if unknown:
+        raise PolicyValidationError(f"'{prefix}' has unknown key(s): {', '.join(unknown)}")
 
-    Raises :class:`PolicyValidationError` on empty settings, unknown keys,
-    contradictory options, or invalid types so callers fail closed rather than
-    silently weakening enforcement.
-    """
+    raw_name = raw.get("name", f"ceiling-{index}")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise PolicyValidationError(f"'{prefix}.name' must be a non-empty string")
+    name = raw_name.strip()
+    if name in seen_names:
+        raise PolicyValidationError(f"Duplicate chat_ceiling name {name!r} at '{prefix}'")
+    seen_names.add(name)
+
+    if "chats" not in raw:
+        raise PolicyValidationError(f"'{prefix}.chats' is required")
+    raw_chats = raw["chats"]
+    if not isinstance(raw_chats, list) or not raw_chats:
+        raise PolicyValidationError(f"'{prefix}.chats' must be a non-empty list of chat selectors")
+
+    exact_chats: set[str] = set()
+    group_wild: set[str] = set()
+    all_wild: set[str] = set()
+    for idx, entry in enumerate(raw_chats):
+        kind, val = _parse_chat_target(entry, f"{prefix}.chats[{idx}]")
+        if kind == "exact":
+            exact_chats.add(val)
+        elif kind == "group_wildcard":
+            group_wild.add(val)
+        else:
+            all_wild.add(val)
+
+    # Note: allow MAY be [] (meaning zero guarded tools permitted in this chat).
+    allow = _require_pattern_list(raw.get("allow", []), f"{prefix}.allow")
+    deny = _require_pattern_list(raw.get("deny", []), f"{prefix}.deny")
+
+    return ChatCeiling(
+        name=name,
+        exact_chats=frozenset(exact_chats),
+        group_wildcard_platforms=frozenset(group_wild),
+        all_wildcard_platforms=frozenset(all_wild),
+        allow=allow,
+        deny=deny,
+    )
+
+
+def parse_policy(raw: Any, *, allow_policy_file_pointer: bool = False) -> PolicyConfig:
+    """Strictly parse and validate a policy mapping."""
     if not isinstance(raw, Mapping):
         raise PolicyValidationError(f"Policy settings must be a mapping, got {type(raw).__name__}")
     if not raw:
@@ -294,8 +393,18 @@ def parse_policy(raw: Any, *, allow_policy_file_pointer: bool = False) -> Policy
     raw_rules = raw.get("rules", [])
     if not isinstance(raw_rules, list):
         raise PolicyValidationError(f"'rules' must be a list, got {type(raw_rules).__name__}")
-    seen_names: set[str] = set()
-    rules = tuple(_parse_rule(item, idx, seen_names) for idx, item in enumerate(raw_rules))
+    seen_rule_names: set[str] = set()
+    rules = tuple(_parse_rule(item, idx, seen_rule_names) for idx, item in enumerate(raw_rules))
+
+    raw_ceilings = raw.get("chat_ceilings", [])
+    if not isinstance(raw_ceilings, list):
+        raise PolicyValidationError(
+            f"'chat_ceilings' must be a list, got {type(raw_ceilings).__name__}"
+        )
+    seen_ceiling_names: set[str] = set()
+    chat_ceilings = tuple(
+        _parse_chat_ceiling(item, idx, seen_ceiling_names) for idx, item in enumerate(raw_ceilings)
+    )
 
     audit = _require_bool(raw["audit"], "audit") if "audit" in raw else True
     audit_fail_closed = (
@@ -328,6 +437,7 @@ def parse_policy(raw: Any, *, allow_policy_file_pointer: bool = False) -> Policy
         cron_allow=cron_allow,
         allow_local_cli=allow_local_cli,
         rules=rules,
+        chat_ceilings=chat_ceilings,
         audit=audit,
         audit_fail_closed=audit_fail_closed,
         audit_max_bytes=audit_max_bytes,
@@ -337,6 +447,38 @@ def parse_policy(raw: Any, *, allow_policy_file_pointer: bool = False) -> Policy
 
 def _matches_any(tool_name: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(tool_name, pat) for pat in patterns)
+
+
+def _resolve_active_ceilings(
+    policy: PolicyConfig, identity: ActorIdentity
+) -> tuple[list[ChatCeiling], str | None]:
+    """Return ``(active_ceilings, error_reason)`` for a gateway turn.
+
+    Specificity ladder (most specific tier wins):
+      1. Exact ``platform:chat_id`` ceilings
+      2. Group wildcard ``platform:group:*`` ceilings (only when ``identity.is_group_chat()``)
+      3. Platform wildcard ``platform:*`` ceilings
+    """
+    if not policy.chat_ceilings or identity.source != "gateway":
+        return [], None
+    platform = identity.platform.lower()
+    if not _is_valid_platform(platform):
+        return [], "invalid_chat_platform"
+    if not _is_valid_runtime_id(identity.chat_id):
+        # Fail closed when chat ceilings are configured but the turn carries no valid chat_id.
+        return [], "missing_chat_id"
+
+    exact = [c for c in policy.chat_ceilings if c.matches_exact(platform, identity.chat_id)]
+    if exact:
+        return exact, None
+
+    is_group = identity.is_group_chat()
+    group_wild = [c for c in policy.chat_ceilings if c.matches_group_wildcard(platform, is_group)]
+    if group_wild:
+        return group_wild, None
+
+    all_wild = [c for c in policy.chat_ceilings if c.matches_all_wildcard(platform)]
+    return all_wild, None
 
 
 def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> Decision:
@@ -358,8 +500,26 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
             block_message=f"BLOCKED by actor-gate: tool '{tool_name}' is denied by global policy.",
         )
 
-    # 2. Per-actor explicit deny ALSO applies even if the tool is outside guarded_tools,
-    #    so a rule with deny: ["*"] genuinely blocks every tool for that caller.
+    # 2. Resolve active chat ceilings (for gateway turns).
+    active_ceilings, ceiling_err = _resolve_active_ceilings(policy, identity)
+    ceiling_names = tuple(c.name for c in active_ceilings)
+
+    # Explicit chat ceiling deny applies even outside guarded_tools.
+    for ceiling in active_ceilings:
+        if _matches_any(tool_name, ceiling.deny):
+            return Decision(
+                allowed=False,
+                reason="chat_ceiling_deny",
+                guarded=True,
+                deciding_rule=ceiling.name,
+                matched_ceilings=ceiling_names,
+                block_message=(
+                    f"BLOCKED by actor-gate: tool '{tool_name}' is denied in this chat "
+                    f"(chat ceiling '{ceiling.name}')."
+                ),
+            )
+
+    # 3. Per-actor explicit deny ALSO applies even outside guarded_tools.
     principals = identity.candidate_principals()
     matched = [rule for rule in policy.rules if rule.matches_principals(principals)] if principals else []
     matched_names = tuple(rule.name for rule in matched)
@@ -371,6 +531,7 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
                 guarded=True,
                 deciding_rule=rule.name,
                 matched_rules=matched_names,
+                matched_ceilings=ceiling_names,
                 block_message=f"BLOCKED by actor-gate: caller is denied access to '{tool_name}'.",
             )
 
@@ -427,11 +588,40 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
             ),
         )
 
+    # 4. Enforce chat ceiling upper bound BEFORE or INTERSECTED WITH actor allow.
+    if ceiling_err is not None:
+        return Decision(
+            allowed=False,
+            reason=ceiling_err,
+            guarded=True,
+            matched_rules=matched_names,
+            block_message=(
+                f"BLOCKED by actor-gate: chat ceilings are configured but chat_id is unavailable "
+                f"for '{tool_name}' (fail-closed)."
+            ),
+        )
+
+    for ceiling in active_ceilings:
+        if not _matches_any(tool_name, ceiling.allow):
+            return Decision(
+                allowed=False,
+                reason="chat_ceiling_denied",
+                guarded=True,
+                deciding_rule=ceiling.name,
+                matched_rules=matched_names,
+                matched_ceilings=ceiling_names,
+                block_message=(
+                    f"BLOCKED by actor-gate: tool '{tool_name}' exceeds this chat's permission ceiling "
+                    f"('{ceiling.name}')."
+                ),
+            )
+
     if not matched:
         return Decision(
             allowed=False,
             reason="no_matching_rule",
             guarded=True,
+            matched_ceilings=ceiling_names,
             block_message=f"BLOCKED by actor-gate: caller is not authorized to use '{tool_name}'.",
         )
 
@@ -443,6 +633,7 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
                 guarded=True,
                 deciding_rule=rule.name,
                 matched_rules=matched_names,
+                matched_ceilings=ceiling_names,
             )
 
     return Decision(
@@ -450,5 +641,6 @@ def evaluate(policy: PolicyConfig, identity: ActorIdentity, tool_name: Any) -> D
         reason="default_deny",
         guarded=True,
         matched_rules=matched_names,
+        matched_ceilings=ceiling_names,
         block_message=f"BLOCKED by actor-gate: caller is not authorized to use '{tool_name}'.",
     )

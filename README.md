@@ -4,8 +4,9 @@ Fail-closed per-actor tool and MCP access control plugin for [Hermes Agent](http
 
 `actor-gate` enforces static allow/deny rules in `pre_tool_call` keyed strictly on the verified turn sender (`HERMES_SESSION_ACTOR_ID`). It has zero third-party dependencies, no network calls, no chat-mutable privileges, and no implicit `owner` fallback.
 
-## Security invariants (`v0.1.1`)
+## Security invariants (`v0.2.0`)
 
+- **Per-chat permission ceilings (`chat_ceilings`)**: Effective permission in any gateway chat is `actor_rules INTERSECT chat_ceiling`. Even an admin cannot exceed a chat's configured tool ceiling (including `allow: []` for zero-tool broadcast chats). Exact `platform:chat_id` rules override `platform:group:*` / `platform:*` defaults, so unknown groups can be locked down by default while trusted groups keep their exact bounds.
 - **Hook registration never blocks or throws**: `register()` does no disk I/O or policy parsing, preventing startup timeouts or invalid policies from rolling back hook registration.
 - **Strict Hermes config reading**: Uses `ConfigStore.active().read(on_error=OnReadError.RAISE, readonly=True)` and rejects `FailedConfigRead`, missing entries, or empty `{}` settings (fail-closed).
 - **Actor-only identity**: Reads `HERMES_SESSION_ACTOR_ID` via `bound_session_env` inside gateway processes (`session_context_engaged() == True`). Never falls back to `HERMES_SESSION_USER_ID` and never trusts `os.environ` on `ImportError` or outside a gateway host.

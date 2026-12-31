@@ -58,6 +58,7 @@ class AuditLogger:
                 "pid": os.getpid(),
                 "source": identity.source,
                 "platform": identity.platform,
+                "chat_id": identity.chat_id,
                 "actor_id": identity.actor_id,
                 "chat_type": identity.chat_type,
                 "turn_origin": identity.turn_origin,
@@ -66,6 +67,7 @@ class AuditLogger:
                 "reason": decision.reason,
                 "deciding_rule": decision.deciding_rule,
                 "matched_rules": list(decision.matched_rules),
+                "matched_ceilings": list(decision.matched_ceilings),
             }
             line = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 

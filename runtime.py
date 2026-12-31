@@ -117,6 +117,7 @@ def read_hermes_identity() -> ActorIdentity:
     actor_id = reader("HERMES_SESSION_ACTOR_ID") or ""
     user_id = reader("HERMES_SESSION_USER_ID") or ""
     user_id_alt = reader("HERMES_SESSION_USER_ID_ALT") or ""
+    chat_id = reader("HERMES_SESSION_CHAT_ID") or ""
     chat_type = (reader("HERMES_SESSION_CHAT_TYPE") or "").strip().lower()
 
     if turn_origin:
@@ -126,6 +127,7 @@ def read_hermes_identity() -> ActorIdentity:
             actor_id=actor_id,
             user_id=user_id,
             user_id_alt=user_id_alt,
+            chat_id=chat_id,
             chat_type=chat_type,
             turn_origin=str(turn_origin),
         )
@@ -141,6 +143,7 @@ def read_hermes_identity() -> ActorIdentity:
             actor_id=actor_id,
             user_id=user_id,
             user_id_alt=user_id_alt,
+            chat_id=chat_id,
             chat_type=chat_type,
         )
 
@@ -151,6 +154,7 @@ def read_hermes_identity() -> ActorIdentity:
             actor_id=actor_id,
             user_id=user_id,
             user_id_alt=user_id_alt,
+            chat_id=chat_id,
             chat_type=chat_type,
         )
 
@@ -160,6 +164,7 @@ def read_hermes_identity() -> ActorIdentity:
         actor_id=actor_id,
         user_id=user_id,
         user_id_alt=user_id_alt,
+        chat_id=chat_id,
         chat_type=chat_type,
     )
 
